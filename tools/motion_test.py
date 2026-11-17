@@ -90,12 +90,105 @@ def settle(mc, joint, target_deg, timeout=SETTLE_TIMEOUT):
     return read_angles(mc)
 
 
+def settle_coords(mc, timeout=SETTLE_TIMEOUT):
+    """等末端坐标稳定下来（连续两次读数几乎不变）。"""
+    t0 = time.time()
+    prev = read_coords(mc)
+    while time.time() - t0 < timeout:
+        time.sleep(0.25)
+        cur = read_coords(mc)
+        if cur is None:
+            return None
+        if prev is not None and np.linalg.norm(cur[:3] - prev[:3]) < 0.3:
+            return cur
+        prev = cur
+    return prev
+
+
+def run_coords_test(mc, dz, speed):
+    """测固件支不支持 send_coords（笛卡尔指令）。
+
+    这决定了真机后端的架构：
+      支持  → 算法层"球拍去哪个世界坐标"可以直接下发，不用自己写 6 轴逆解；
+      不支持 → 必须自研正逆解。
+    """
+    print("=" * 70)
+    print("笛卡尔指令测试（send_coords）")
+    print("=" * 70)
+    power, free = mc.is_power_on(), mc.is_free_mode()
+    print(f"  上电 = {power}，自由模式 = {free}")
+    if power not in (0, 1):
+        sys.exit("  机械臂没有应答（-1）。请先在屏幕上选 USB UART 并按 OK、等 Atom ok。")
+    if power != 1 or free != 0:
+        sys.exit("  需要：已上电（power=1）且不在自由模式（free=0）。")
+
+    a0, c0 = show(mc, "起始姿态")
+    if a0 is None or c0 is None:
+        return 1
+
+    target = c0.copy()
+    target[2] += dz
+    print()
+    print(f"  动作：末端沿 z 方向移动 {dz:+.1f} mm（往下 = 负值，从最大伸展量往里收，不会超程）")
+    print(f"        {np.round(c0[:3], 1).tolist()}  →  {np.round(target[:3], 1).tolist()}")
+    print(f"  速度 {speed}（慢），姿态朝向保持不变")
+    got = _ask("\n  确认开始？输入 MOVE ：")
+    if got != "MOVE":
+        return 0
+
+    print("\n  5 秒后开始…… (Ctrl+C 可中止)")
+    for i in range(5, 0, -1):
+        print(f"  {i}", end="", flush=True)
+        time.sleep(1.0)
+    print()
+
+    ret = mc.send_coords(target.tolist(), speed, 1)      # mode 1 = 直线插值
+    print(f"  send_coords 返回: {ret!r}")
+    c1 = settle_coords(mc)
+    a1 = read_angles(mc)
+    time.sleep(0.3)
+    c1 = read_coords(mc)
+    if c1 is None or a1 is None:
+        print("  ✗ 移动后读不到数据，停止。")
+        return 1
+
+    moved = float(np.linalg.norm(c1[:3] - c0[:3]))
+    err = float(np.linalg.norm(c1[:3] - target[:3]))
+    da = float(np.abs(a1 - a0).max())
+    print()
+    print(f"  实测末端位移 {moved:.2f} mm（目标 {abs(dz):.1f} mm），到位误差 {err:.2f} mm")
+    print(f"  关节最大变化 {da:.2f}°")
+
+    # 回原位
+    print("\n  回到起始姿态……")
+    mc.send_coords(c0.tolist(), speed, 1)
+    settle_coords(mc)
+    c2 = read_coords(mc)
+    if c2 is not None:
+        print(f"  回位后与起始的末端差 {float(np.linalg.norm(c2[:3] - c0[:3])):.2f} mm")
+
+    print()
+    print("=" * 70)
+    if moved >= abs(dz) * 0.5:
+        print(f"  ✅ send_coords 有效：末端真的动了 {moved:.1f} mm（到位误差 {err:.1f} mm）")
+        print(f"     → 真机可以直接接受笛卡尔目标，**不需要自己写 6 轴逆解**。")
+    else:
+        print(f"  ❌ send_coords 没生效：末端只动了 {moved:.2f} mm（≈ 没动）。")
+        print(f"     → 固件的笛卡尔指令走不通，真机后端必须自研 6 轴正逆解。")
+    print("=" * 70)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="运动闭环测试（小幅、净位移为零）")
     ap.add_argument("--joints", type=str, default="1,2,3,4,5,6",
                     help="要测的关节，如 1,2,3（默认全部）")
     ap.add_argument("--delta", type=float, default=5.0, help="步长（度），默认 5，上限 10")
     ap.add_argument("--speed", type=int, default=10, help="速度 1~100，默认 10（慢）")
+    ap.add_argument("--coords", action="store_true",
+                    help="改测笛卡尔指令 send_coords（末端走 dz 毫米），不动关节")
+    ap.add_argument("--dz", type=float, default=-10.0,
+                    help="--coords 时末端沿 z 的位移 mm，默认 -10（往下，安全）")
     args = ap.parse_args()
 
     try:
@@ -121,6 +214,8 @@ def main():
         sys.exit(f"打不开串口 {cfg['port']}@{cfg['baud']}：{e}")
 
     try:
+        if args.coords:
+            return run_coords_test(mc, args.dz, args.speed)
         return run(mc, joints, args.delta, args.speed)
     except KeyboardInterrupt:
         print("\n\n  已中断（Ctrl+C）。机械臂停在当前位置，没有继续动作。")
