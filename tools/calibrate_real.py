@@ -10,8 +10,16 @@
     python tools/calibrate_real.py --status      # 只读：看当前角度/编码器/上电/夹爪
     python tools/calibrate_real.py --unlock      # 进自由模式，之后可以用手掰动
     python tools/calibrate_real.py --lock        # 退出自由模式并锁住（停在当前姿态）
+    python tools/calibrate_real.py --save-zero   # 把当前锁住的姿态记为 0°（不移动，最安全）
     python tools/calibrate_real.py --zero-test   # 慢速回到全 0，用来判断"到底校没校过"
     python tools/calibrate_real.py --write       # 松闸 → 你手摆零位 → 写零点（写舵机 EEPROM）
+
+推荐流程（断电摆、上电记账，机械臂完全不用被指令驱动）：
+    1) 托住手臂 → 关电源 → 用手把 6 个关节摆到机械零位（竖直直线）
+    2) 保持不动 → 开电源（它在原地锁住，不会自己动）
+    3) python tools/calibrate_real.py --status      看角度
+    4) python tools/calibrate_real.py --save-zero   记成 0°
+    5) python tests/check_real.py                   复核
 
 上电状态下舵机是**力矩锁定**的，用手掰不动，硬掰只会堵转（刺耳声）并磨损齿轮。
 要用手摆姿态，必须先 `--unlock` 进自由模式；`--lock` 会把姿态锁在当前位置。
@@ -180,6 +188,60 @@ def cmd_lock(mc, cfg):
     print("      想写零点 → python tools\\calibrate_real.py --write")
 
 
+def cmd_save_zero(mc, cfg):
+    """把【当前锁住的姿态】记为各关节 0°（不松闸、不移动）。
+
+    这是给"断电用手摆好 → 上电原地锁住 → 记账"这条流程用的：
+    整个过程机械臂不需要被指令驱动，最安全。
+    """
+    print("=" * 70)
+    print("把当前姿态记为 0°（写舵机 EEPROM，不移动机械臂）")
+    print("=" * 70)
+
+    free = mc.is_free_mode()
+    if free == 1:
+        sys.exit("当前是自由模式（is_free_mode=1），姿态不稳定，不能记账。\n"
+                 "  先跑 --lock 把姿态锁住，再回来跑 --save-zero。")
+
+    print(f"  上电 = {mc.is_power_on()}，自由模式 = {free}（0 = 已锁住，可以记账）")
+    angles, encs = read_state(mc, "当前姿态 —— 这组角度即将被记为全 0")
+    if angles is None:
+        sys.exit("读不到角度，先检查连接。")
+
+    print()
+    print("  写入后，上面这些角度会变成 0，之后所有运动学都以这个姿态为基准。")
+    confirm("""确认现在机械臂就是机械零位？
+  · 底座到末端是一条竖直直线（J2 大臂竖起、J3 小臂共线、腕部不折）；
+  · 如果它是歪的/折的，现在按回车取消，先断电摆好再来。""", "SAVE")
+
+    print("\n  写入中……")
+    for j in range(1, 7):
+        try:
+            mc.set_servo_calibration(j)
+            print(f"    J{j} 已写入")
+        except Exception as e:        # noqa: BLE001
+            print(f"    J{j} 写入失败：{type(e).__name__}: {e}")
+        time.sleep(0.35)
+
+    print("\n  断电重启使其生效……")
+    mc.power_off()
+    time.sleep(1.5)
+    mc.power_on()
+    time.sleep(1.0)
+
+    final, _ = read_state(mc, "重启后的读数")
+    if final is None:
+        print("  ⚠ 重启后读不到数据，请重新插拔 USB 再跑 --status。")
+        return
+    dev = np.abs(final).max()
+    print()
+    if dev <= 3.0:
+        print(f"  ✅ 校准完成：六轴读数最大偏差 {dev:.2f}°（应为全 ≈ 0）")
+        print(f"     接着跑：python tests\\check_real.py 复核")
+    else:
+        print(f"  ⚠ 写入后仍偏离 0 最大 {dev:.2f}°，可能没写进去。可重跑本命令。")
+
+
 # ======================================================================
 def cmd_status(mc, cfg):
     print("=" * 70)
@@ -323,6 +385,8 @@ def main():
     g.add_argument("--unlock", action="store_true", help="进自由模式（可用手掰动）")
     g.add_argument("--lock", action="store_true", help="退出自由模式并锁住")
     g.add_argument("--zero-test", action="store_true", help="慢速回全 0，判断是否已校准")
+    g.add_argument("--save-zero", action="store_true",
+                   help="把当前锁住的姿态记为 0°（不移动，最安全）")
     g.add_argument("--write", action="store_true", help="松闸→手摆零位→写零点")
     ap.add_argument("--speed", type=int, default=20, help="移动速度 1~100（默认 20）")
     args = ap.parse_args()
@@ -338,6 +402,8 @@ def main():
             cmd_lock(mc, cfg)
         elif args.zero_test:
             cmd_zero_test(mc, cfg, args.speed)
+        elif args.save_zero:
+            cmd_save_zero(mc, cfg)
         else:
             cmd_write(mc, cfg)
     except KeyboardInterrupt:
