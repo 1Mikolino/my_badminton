@@ -191,6 +191,23 @@ class RealBackend(RobotHAL):
             "    3) ext（伸缩量）在实机上怎么表达 —— myCobot 280 没有移动副（无伸缩关节）。\n"
             "  要原始数据请用 read_arm_raw()。")
 
+    def read_racket(self, side):
+        """末端（当前是夹爪尖端，将来挂球拍则加偏移）位置，**单位 m**。
+
+        ⚠ 坐标系：这是固件回报的、**以机械臂底座为原点**的坐标
+           （x 前 / y 左 / z 上，底座在 z=0）。
+           要换成场地世界坐标，还需要"底座装在场地哪里、朝向如何"这个安装变换，
+           目前还没有标定 —— 所以这里只报底座坐标系，不假装知道世界坐标。
+        """
+        self._check_side(side)
+        self._ensure_open()
+        c = self._mc.get_coords()
+        if not isinstance(c, (list, tuple)) or len(c) < 3:
+            raise ConnectionError(
+                f"读末端坐标失败（get_coords 返回 {c!r}；-1 表示没有应答）。\n"
+                f"  检查屏幕是否选中 USB UART / Atom 是否 ok。")
+        return np.asarray(c[:3], dtype=float) / 1000.0
+
     def read_arm_raw(self, side, full=False) -> RawArmReading:
         """读 6 轴原始角度（度）。不做任何自由度映射。
 

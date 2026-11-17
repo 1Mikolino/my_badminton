@@ -196,6 +196,13 @@ def main():
         check("夹爪可读", raw.gripper is not None,
               f"gripper = {raw.gripper}°（id {cfg.get('gripper_id')}）")
 
+        r = rb.read_racket("left")
+        check("read_racket 给出末端坐标（m，底座坐标系）",
+              r.shape == (3,) and np.all(np.isfinite(r))
+              and 0.0 < float(np.linalg.norm(r)) < 0.6,
+              f"racket = {np.round(r, 4).tolist()} m（= "
+              f"{np.round(r * 1000, 1).tolist()} mm）")
+
         # 提示性信息：不算通过/失败，但很值得看
         if a[1] > 90.0 or a[1] < -135.0:
             print(f"         ⚠ J2 = {a[1]:.2f}°，超出 myCobot 280 公开的 −135°~90°：")

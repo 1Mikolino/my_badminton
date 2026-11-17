@@ -218,6 +218,35 @@ def main():
           f"左臂 deviated {np.round(np.abs(l_arm.angles - home).max(), 3)} rad")
 
     # ------------------------------------------------------------------
+    section("【8】笛卡尔接口（意图级：球拍在哪 / 去哪）")
+    # ------------------------------------------------------------------
+    hal.reset()
+    r0 = hal.read_racket("left")
+    a0 = hal.read_arm("left")
+    check("read_racket 默认取 read_arm().racket_pos",
+          np.allclose(r0, a0.racket_pos),
+          f"racket = {np.round(r0, 4).tolist()} m")
+
+    target = np.asarray(r0, float) + np.array([0.0, 0.0, 0.08])   # 向上 8 cm
+    hal.command_racket_pose("left", target)
+    for _ in range(int(1.5 / hal.dt)):
+        hal.step()
+    r1 = hal.read_racket("left")
+    err = float(np.linalg.norm(r1 - target))
+    check("command_racket_pose 后末端真的到位（< 5 mm）", err < 0.005,
+          f"目标 {np.round(target, 3).tolist()} → 实测 {np.round(r1, 3).tolist()}，"
+          f"误差 {err * 1000:.2f} mm")
+
+    try:
+        hal.command_racket_pose("left", [99.0, 0.0, 1.0])
+        ok, why = False, "居然没报错"
+    except ValueError as e:
+        ok, why = True, str(e).splitlines()[0]
+    except Exception as e:                 # noqa: BLE001
+        ok, why = False, f"抛的是 {type(e).__name__}"
+    check("不可达目标明确报错（不静默截断）", ok, why)
+
+    # ------------------------------------------------------------------
     n_pass = sum(_results)
     n_all = len(_results)
     print()

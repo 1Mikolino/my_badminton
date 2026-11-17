@@ -137,3 +137,32 @@ class RobotHAL(ABC):
 
     def read_all_chassis(self):
         return {s: self.read_chassis(s) for s in self.SIDES}
+
+    # ------------------------------------------------------------------
+    # 意图级接口（笛卡尔）：算法层真正想要的
+    # ------------------------------------------------------------------
+    def read_racket(self, side):
+        """末端（球拍中心）的世界坐标 (3,)，单位 m。
+
+        为什么要有这条而不只有 `read_arm()`：
+            算法层真正关心的是"球拍在哪、要去哪"，而不是"某套关节参数化"。
+            `[yaw, pitch, ext]` 是**仿真机器人**的参数化；真机是 6 轴、没有伸缩副，
+            两者没有天然对应关系。用笛卡尔坐标表达意图，两个后端都能实现：
+                SimBackend  → 正解算出来
+                RealBackend → 固件回报的末端坐标（get_coords）
+        默认实现直接取 `read_arm().racket_pos`，所以只实现 `read_arm` 的后端自动可用。
+        """
+        return np.asarray(self.read_arm(side).racket_pos, dtype=float).copy()
+
+    def command_racket_pose(self, side, pos, max_speed=None):
+        """让末端移动到世界坐标 `pos` (3,)，单位 m。
+
+        `max_speed` 的含义由后端决定（仿真里是各关节速度上限向量）；
+        真机后端可以忽略它，或换算成 send 的 speed。
+
+        没实现的后端会抛 NotImplementedError —— 这是**故意的**：
+        宁可明确报错，也不要把笛卡尔目标悄悄当成关节角去发。
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} 没有实现 command_racket_pose()："
+            f"这个后端只支持关节空间指令。")

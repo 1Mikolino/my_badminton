@@ -32,6 +32,7 @@ class _ArmTrack:
         self.side = side
         self.p = side[0]
         self.base = float(arm_cfg["base_length"])
+        self.link_max = float(arm_cfg["link_length"])
         self.wn = 25.0
         self.zeta = 1.0
         self.tau_max = np.array([100.0, 100.0, 300.0])
@@ -148,6 +149,23 @@ class SimBackend(RobotHAL):
         st.q_target = np.asarray(q_target, dtype=float).copy()
         if v_max is not None:
             st.v_lim = np.asarray(v_max, dtype=float).copy()
+
+    def command_racket_pose(self, side, pos, max_speed=None):
+        """笛卡尔目标 → IK → 关节指令。目标不可达时明确报错。"""
+        import arm_kinematics as K
+
+        st = self.arms[side]
+        cx = np.asarray(self.data.xpos[self._chassis[side]["body"]][:2], dtype=float)
+        rel = np.asarray(pos, dtype=float) - K.shoulder_world(cx)
+        sol = K.ik(rel, st.link_max, st.base)
+        if sol is None:
+            raise ValueError(
+                f"command_racket_pose: 目标 "
+                f"{np.round(np.asarray(pos, float), 3).tolist()} 超出可达范围"
+                f"（肩关节 {np.round(K.shoulder_world(cx), 3).tolist()}，"
+                f"伸展 {st.base}~{st.link_max} m）")
+        self.command_arm_joints(side, sol, max_speed)
+        return sol
 
     # ==================================================================
     # 复位
