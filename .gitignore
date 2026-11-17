@@ -5,3 +5,4 @@ venv/
 .vscode/
 .idea/
 *.log
+MUJOCO_LOG.TXT

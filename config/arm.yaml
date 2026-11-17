@@ -1,2 +1,10 @@
-link_length: 0.90 # 臂长 m
-max_angular_speed: 15.0 # 最大角速度 rad/s
+# 机械臂参数
+# 说明：为了让"2 自由度 + 伸缩"这个简化模型能模拟真实 6 自由度机械臂的
+#       【整个工作空间球体】可达能力，加了一个棱柱（伸缩）关节：
+#       实际可达距离 = base_length + extension，范围 [base_length, link_length]
+
+link_length: 0.90        # 最大可达距离 m（含伸缩）
+max_angular_speed: 15.0  # 旋转关节最大角速度 rad/s
+
+base_length: 0.15        # 固定基段长度 m（伸缩关节起点离肩关节的距离）
+max_linear_speed: 0.80   # 伸缩关节最大线速度 m/s

@@ -1,0 +1,10 @@
+﻿ball,serve,serve_desc,hits,outcome,reason
+1,high_clear,高远球,0,point,球落在左方半场
+2,fast_flat,平快球,1,point,球落在右方半场
+3,net_drop,网前球,0,point,球落在左方半场
+4,high_clear,高远球,1,point,球落在右方半场
+5,fast_flat,平快球,1,point,球落在右方半场
+6,net_drop,网前球,0,point,球落在左方半场
+7,high_clear,高远球,0,point,球落在左方半场
+8,fast_flat,平快球,0,point,球落在左方半场
+9,net_drop,网前球,0,point,球落在左方半场

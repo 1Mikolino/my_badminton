@@ -1,0 +1,186 @@
+<mujoco model="badminton_match">
+  <!-- ============================================================
+       羽毛球双人对战场景
+       · 球场（地面 + 白线）+ 球网
+       · 左机器人 / 右机器人：底盘(2 个 slide joint) + 2DOF 臂(yaw+pitch) + 球拍
+       · 羽毛球：freejoint 自由飞行
+       · 3 台相机
+
+       坐标：原点在网中央地面，x 正方向是【左机器人】侧
+       底盘尺寸/可达范围 与 config/chassis.yaml 对应
+       臂长 / 角速度上限 与 config/arm.yaml    对应
+       球的 质量/半径    与 config/physics.yaml 对应
+       （以上由 tests/check_scene.py 校验）
+       ============================================================ -->
+
+  <compiler angle="degree" autolimits="true"/>
+
+  <option timestep="0.008" gravity="0 0 -9.81" integrator="RK4"/>
+
+  <visual>
+    <headlight diffuse="0.65 0.65 0.65" ambient="0.35 0.35 0.35" specular="0.15 0.15 0.15"/>
+    <global azimuth="140" elevation="-22" offwidth="1600" offheight="900"/>
+    <map znear="0.05" zfar="80"/>
+  </visual>
+
+  <asset>
+    <texture name="tex_floor" type="2d" builtin="checker" width="512" height="512"
+             rgb1="0.20 0.42 0.28" rgb2="0.24 0.48 0.32" markrgb="1 1 1" mark="cross"/>
+    <material name="mat_floor"   texture="tex_floor" texrepeat="16 9" reflectance="0.03"/>
+    <material name="mat_line"    rgba="1.00 1.00 1.00 1"/>
+    <material name="mat_net"     rgba="0.72 0.74 0.78 0.30"/>
+    <material name="mat_robot_l" rgba="0.18 0.50 0.85 1"/>
+    <material name="mat_robot_r" rgba="0.90 0.42 0.12 1"/>
+    <material name="mat_racket"  rgba="0.12 0.12 0.12 1"/>
+    <material name="mat_ball"    rgba="0.98 0.98 0.98 1"/>
+  </asset>
+
+  <worldbody>
+    <!-- ==================== 地面 ==================== -->
+    <geom name="floor" type="plane" size="15 9 0.1" material="mat_floor"/>
+
+    <!-- ==================== 球场白线（纯视觉，不参与碰撞） ==================== -->
+    <!-- 两条边线（沿 x，位于 y = ±3.05） -->
+    <geom name="line_side_pos" type="box" size="6.70 0.02 0.001" pos="0  3.05 0.001"
+          material="mat_line" contype="0" conaffinity="0"/>
+    <geom name="line_side_neg" type="box" size="6.70 0.02 0.001" pos="0 -3.05 0.001"
+          material="mat_line" contype="0" conaffinity="0"/>
+    <!-- 两条底线（沿 y，位于 x = ±6.70） -->
+    <geom name="line_base_pos" type="box" size="0.02 3.05 0.001" pos=" 6.70 0 0.001"
+          material="mat_line" contype="0" conaffinity="0"/>
+    <geom name="line_base_neg" type="box" size="0.02 3.05 0.001" pos="-6.70 0 0.001"
+          material="mat_line" contype="0" conaffinity="0"/>
+    <!-- 中线（沿 x，位于 y = 0，把左右发球区分开） -->
+    <geom name="line_center" type="box" size="6.70 0.02 0.001" pos="0 0 0.001"
+          material="mat_line" contype="0" conaffinity="0"/>
+
+    <!-- ==================== 球网（x = 0） ==================== -->
+    <body name="net" pos="0 0 0">
+      <!-- 网面：从地面到 1.524 m -->
+      <geom name="net_panel" type="box" size="0.010 3.05 0.762" pos="0 0 0.762"
+            material="mat_net" friction="0.2 0.01 0.01"/>
+      <!-- 两根网柱 -->
+      <geom name="net_post_pos" type="cylinder" size="0.030 0.775" pos="0  3.05 0.775"
+            material="mat_line"/>
+      <geom name="net_post_neg" type="cylinder" size="0.030 0.775" pos="0 -3.05 0.775"
+            material="mat_line"/>
+    </body>
+
+    <!-- ==================== 左机器人 ==================== -->
+    <body name="robot_left" pos="2.5 0 0">
+      <!-- 底盘：两个 slide joint，只能在平面内平移（不会翻、不会飞） -->
+      <joint name="l_cx" type="slide" axis="1 0 0" range="-1.5 1.5" damping="4"/>
+      <joint name="l_cy" type="slide" axis="0 1 0" range="-3.0 3.0" damping="4"/>
+      <geom name="l_chassis" type="cylinder" size="0.20 0.10" pos="0 0 0.10"
+            mass="6.0" material="mat_robot_l" friction="0.9 0.01 0.01"/>
+      <!-- 立柱：把肩关节抬到 1.20 m（否则只能接贴地球，打不了回合） -->
+      <geom name="l_mast" type="capsule" fromto="0 0 0.20  0 0 1.10" size="0.045"
+            mass="1.2" material="mat_robot_l"/>
+
+      <!-- 偏航关节 J1（绕 z）
+           范围放宽到 ±360°：左机器人的 home 正好在 ±180° 的接缝上，
+           若限位只到 ±180°，从 +180° 到 -150° 就得绕 330°（多花 0.35 s）。
+           放宽后配合控制器里的「最短路径」处理，只需转 30°。 -->
+      <body name="l_yaw" pos="0 0 1.10">
+        <joint name="l_j1" type="hinge" axis="0 0 1" range="-360 360" damping="0.8"/>
+        <geom name="l_yaw_col" type="capsule" fromto="0 0 0  0 0 0.10" size="0.050"
+              mass="0.8" material="mat_robot_l"/>
+
+        <!-- 俯仰关节 J2（绕 y） -->
+        <body name="l_pitch" pos="0 0 0.10">
+          <joint name="l_j2" type="hinge" axis="0 1 0" range="-80 80" damping="0.8"/>
+          <!-- 固定基段 0.15 m -->
+          <geom name="l_base_link" type="capsule" fromto="0 0 0  0.15 0 0" size="0.032"
+                mass="0.45" material="mat_robot_l"/>
+
+          <!-- ★ 伸缩关节 J3（沿 +x 平移，行程 0.75 m）
+               加它是为了模拟真实 6 自由度臂"整个工作空间球体都能到"的能力；
+               没有它，2 自由度臂只能落在球壳上，规划器和执行就对不上了。 -->
+          <body name="l_ext" pos="0.15 0 0">
+            <joint name="l_j3" type="slide" axis="1 0 0" range="0 0.75" damping="1.0"/>
+            <geom name="l_ext_rod" type="capsule" fromto="0 0 0  0.06 0 0" size="0.018"
+                  mass="0.20" material="mat_robot_l"/>
+
+            <!-- 球拍：位于伸缩末端，0.15 kg（符合实机 250 g 负载） -->
+            <body name="l_racket" pos="0 0 0">
+              <geom name="l_racket_head" type="cylinder" size="0.14 0.006" euler="0 90 0"
+                    mass="0.15" material="mat_racket"/>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+
+    <!-- ==================== 右机器人（与左机器人镜像布局） ==================== -->
+    <body name="robot_right" pos="-2.5 0 0">
+      <joint name="r_cx" type="slide" axis="1 0 0" range="-1.5 1.5" damping="4"/>
+      <joint name="r_cy" type="slide" axis="0 1 0" range="-3.0 3.0" damping="4"/>
+      <geom name="r_chassis" type="cylinder" size="0.20 0.10" pos="0 0 0.10"
+            mass="6.0" material="mat_robot_r" friction="0.9 0.01 0.01"/>
+      <!-- 立柱 -->
+      <geom name="r_mast" type="capsule" fromto="0 0 0.20  0 0 1.10" size="0.045"
+            mass="1.2" material="mat_robot_r"/>
+
+      <body name="r_yaw" pos="0 0 1.10">
+        <joint name="r_j1" type="hinge" axis="0 0 1" range="-360 360" damping="0.8"/>
+        <geom name="r_yaw_col" type="capsule" fromto="0 0 0  0 0 0.10" size="0.050"
+              mass="0.8" material="mat_robot_r"/>
+
+        <body name="r_pitch" pos="0 0 0.10">
+          <joint name="r_j2" type="hinge" axis="0 1 0" range="-80 80" damping="0.8"/>
+          <geom name="r_base_link" type="capsule" fromto="0 0 0  0.15 0 0" size="0.032"
+                mass="0.45" material="mat_robot_r"/>
+
+          <!-- ★ 伸缩关节 J3 -->
+          <body name="r_ext" pos="0.15 0 0">
+            <joint name="r_j3" type="slide" axis="1 0 0" range="0 0.75" damping="1.0"/>
+            <geom name="r_ext_rod" type="capsule" fromto="0 0 0  0.06 0 0" size="0.018"
+                  mass="0.20" material="mat_robot_r"/>
+
+            <body name="r_racket" pos="0 0 0">
+              <geom name="r_racket_head" type="cylinder" size="0.14 0.006" euler="0 90 0"
+                    mass="0.15" material="mat_racket"/>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+
+    <!-- ==================== 羽毛球 ==================== -->
+    <body name="shuttlecock" pos="1.2 0 2.2">
+      <freejoint name="ball_free"/>
+      <geom name="ball" type="sphere" size="0.030" mass="0.005"
+            material="mat_ball" condim="3" friction="0.5 0.01 0.01"/>
+    </body>
+
+    <!-- ==================== 相机 ==================== -->
+    <!-- 侧视：看整个场地和球网（y 负方向看向场地） -->
+    <camera name="cam_side" pos="0 -13.5 5.5" xyaxes="1 0 0  0 0.38 0.92" fovy="45"/>
+    <!-- 俯视：看跑位和落点 -->
+    <camera name="cam_top" pos="0 0 15" xyaxes="1 0 0  0 1 0" fovy="48"/>
+    <!-- 斜视：最直观的全景（够高，避免球网挡住远端机器人） -->
+    <camera name="cam_iso" pos="9.0 -9.0 11.0" xyaxes="0.707 0.707 0  -0.463 0.463 0.757" fovy="45"/>
+  </worldbody>
+
+  <!-- ==================== 执行器 ==================== -->
+  <actuator>
+    <!-- 底盘：速度控制（ctrl 单位 m/s，范围与 chassis.yaml 一致） -->
+    <velocity name="l_cx_vel" joint="l_cx" kv="600" ctrlrange="-3.0 3.0"/>
+    <velocity name="l_cy_vel" joint="l_cy" kv="600" ctrlrange="-3.0 3.0"/>
+    <velocity name="r_cx_vel" joint="r_cx" kv="600" ctrlrange="-3.0 3.0"/>
+    <velocity name="r_cy_vel" joint="r_cy" kv="600" ctrlrange="-3.0 3.0"/>
+
+    <!-- 机械臂：力矩控制（旋转关节 N·m / 伸缩关节 N，上限 ±100 / ±300）
+         为什么用 motor（力矩）而不是 position / velocity：
+           · position 执行器（只有 P 增益）+ 被动阻尼 → 欠阻尼二阶系统，剧烈振荡
+           · velocity 执行器无法克服重力保持位置（重力让关节持续下坠直到失控）
+           · 力矩控制 + Python 侧的重力补偿（data.qfrc_bias）+ 级联 P 控制，
+             既不会振荡，又能精确限速，还能稳稳顶住重力。 -->
+    <motor name="l_j1_tau" joint="l_j1" ctrlrange="-100 100"/>
+    <motor name="l_j2_tau" joint="l_j2" ctrlrange="-100 100"/>
+    <motor name="l_j3_tau" joint="l_j3" ctrlrange="-300 300"/>
+    <motor name="r_j1_tau" joint="r_j1" ctrlrange="-100 100"/>
+    <motor name="r_j2_tau" joint="r_j2" ctrlrange="-100 100"/>
+    <motor name="r_j3_tau" joint="r_j3" ctrlrange="-300 300"/>
+  </actuator>
+</mujoco>

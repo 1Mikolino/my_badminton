@@ -1,0 +1,11 @@
+﻿round,serve,server,hits,winner,reason,landing_x,landing_y
+1,net_drop,right,0,right,球落在左方半场,1.89,0.0
+2,net_drop,right,0,right,球落在左方半场,2.212,0.006
+3,high_clear,right,1,left,球落在右方半场,-3.097,2.464
+4,high_clear,left,1,right,球落在左方半场,2.926,2.395
+5,net_drop,right,0,right,球落在左方半场,1.803,-0.034
+6,high_clear,right,0,right,球落在左方半场,3.184,-0.005
+7,net_drop,right,0,right,球落在左方半场,1.89,0.0
+8,net_drop,right,0,right,球落在左方半场,1.89,0.0
+9,fast_flat,right,1,left,球落在右方半场,-3.34,-2.567
+10,high_clear,left,1,right,球落在左方半场,3.127,-2.476

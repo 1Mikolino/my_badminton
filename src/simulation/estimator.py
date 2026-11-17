@@ -57,6 +57,12 @@ class _BaseEstimator:
         """把速度夹到允许范围内，防止估计发散（验收第 4 条）。"""
         self.x[3:6] = np.clip(self.x[3:6], -self.V_LIMIT, self.V_LIMIT)
 
+    def reset(self):
+        """清空估计状态（新的一球开始时调用，否则会带着上一球的历史）。"""
+        self.x = np.zeros(6)
+        self.P = np.eye(6)
+        self.initialized = False
+
     # ---------------- 子类必须实现 ----------------
     def predict(self, dt):
         raise NotImplementedError

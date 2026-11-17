@@ -28,3 +28,7 @@ class PerceptionPipeline:
                 return None
             else:
                 return old.copy()
+
+    def reset(self):
+        """清空延迟队列（新的一球开始时调用，否则会吐出上一球的位置）。"""
+        self.buffer.clear()
