@@ -189,15 +189,19 @@ def cmd_lock(mc, cfg):
     print("      想写零点 → python tools\\calibrate_real.py --write")
 
 
-def cmd_save_zero(mc, cfg):
+def cmd_save_zero(mc, cfg, joints=(1, 2, 3, 4, 5, 6)):
     """把【当前锁住的姿态】记为各关节 0°（不松闸、不移动）。
 
     这是给"断电用手摆好 → 上电原地锁住 → 记账"这条流程用的：
     整个过程机械臂不需要被指令驱动，最安全。
+
+    joints 可以只给一部分：例如只写 J5/J6，避免覆盖 J1–J4 已有的正确校准。
     """
+    joints = tuple(sorted(set(int(j) for j in joints)))
     print("=" * 70)
     print("把当前姿态记为 0°（写舵机 EEPROM，不移动机械臂）")
     print("=" * 70)
+    print(f"  本次只写这些关节：{['J%d' % j for j in joints]}")
 
     free = mc.is_free_mode()
     if free == 1:
@@ -209,14 +213,28 @@ def cmd_save_zero(mc, cfg):
     if angles is None:
         sys.exit("读不到角度，先检查连接。")
 
+    # 关键提示：如果被写的关节读数已经接近 0，写进去只是把手工误差固化，
+    # 通常说明这台本来就已经校准过（标记与固件零点一致），不该覆盖。
+    near_zero = [j for j in joints if abs(angles[j - 1]) <= 5.0]
+    far = [j for j in joints if abs(angles[j - 1]) > 5.0]
     print()
-    print("  写入后，上面这些角度会变成 0，之后所有运动学都以这个姿态为基准。")
+    if near_zero:
+        print(f"  ⚠ J{', J'.join(str(j) for j in near_zero)} 已经接近 0"
+              f"（≤5°）：写进去只会把手工对准的误差固化。")
+        print(f"    如果这台本来校准正确，这些关节**不该重写**。")
+    if far:
+        print(f"  ℹ J{', J'.join(str(j) for j in far)} 离 0 较远"
+              f"（{'/'.join(f'{abs(angles[j - 1]):.1f}°' for j in far)}）：")
+        print(f"    只有当你确实把它们对到了半圆标记，才应该在这里记账。")
+
+    print()
+    print("  写入后，上面被写关节的角度会变成 0，之后对它们的运动学以这个姿态为基准。")
     confirm("""确认现在机械臂就是机械零位？
-  · 底座到末端是一条竖直直线（J2 大臂竖起、J3 小臂共线、腕部不折）；
-  · 如果它是歪的/折的，现在按回车取消，先断电摆好再来。""", "SAVE")
+  · 被写的关节两端半圆标记已经对齐（这是机械零位的定义）；
+  · 如果没对齐，现在按回车取消，先断电摆好再来。""", "SAVE")
 
     print("\n  写入中……")
-    for j in range(1, 7):
+    for j in joints:
         try:
             mc.set_servo_calibration(j)
             print(f"    J{j} 已写入")
@@ -234,10 +252,11 @@ def cmd_save_zero(mc, cfg):
     if final is None:
         print("  ⚠ 重启后读不到数据，请重新插拔 USB 再跑 --status。")
         return
-    dev = np.abs(final).max()
+    written = np.array([final[j - 1] for j in joints])
+    dev = float(np.abs(written).max())
     print()
     if dev <= 3.0:
-        print(f"  ✅ 校准完成：六轴读数最大偏差 {dev:.2f}°（应为全 ≈ 0）")
+        print(f"  ✅ 校准完成：被写关节读数最大偏差 {dev:.2f}°（应为全 ≈ 0）")
         print(f"     接着跑：python tests\\check_real.py 复核")
     else:
         print(f"  ⚠ 写入后仍偏离 0 最大 {dev:.2f}°，可能没写进去。可重跑本命令。")
@@ -390,7 +409,19 @@ def main():
                    help="把当前锁住的姿态记为 0°（不移动，最安全）")
     g.add_argument("--write", action="store_true", help="松闸→手摆零位→写零点")
     ap.add_argument("--speed", type=int, default=20, help="移动速度 1~100（默认 20）")
+    ap.add_argument("--joints", type=str, default="1,2,3,4,5,6",
+                    help="--save-zero 时只写这些关节，例如 5,6（默认全部）")
     args = ap.parse_args()
+
+    # 参数校验放在开串口之前：格式错就别去碰硬件
+    joints = None
+    if args.save_zero:
+        try:
+            joints = [int(x) for x in str(args.joints).replace(" ", "").split(",") if x]
+        except ValueError:
+            sys.exit(f"--joints 格式不对：{args.joints!r}，应形如 5,6")
+        if not joints or any(j < 1 or j > 6 for j in joints):
+            sys.exit(f"--joints 只能是 1~6 的逗号列表：{joints}")
 
     cfg = load_yaml(ROOT / "config" / "hardware.yaml")
     mc = open_arm(cfg)
@@ -404,7 +435,7 @@ def main():
         elif args.zero_test:
             cmd_zero_test(mc, cfg, args.speed)
         elif args.save_zero:
-            cmd_save_zero(mc, cfg)
+            cmd_save_zero(mc, cfg, joints)
         else:
             cmd_write(mc, cfg)
     except KeyboardInterrupt:
