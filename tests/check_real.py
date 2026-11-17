@@ -85,6 +85,42 @@ class _Tripwire:
 
 
 # ======================================================================
+_COUNTS_PER_DEG = 4096.0 / 360.0        # Feetech STS3215：0~4095 对应 360°
+_SERVO_MID = 2048.0                     # 舵机中位
+# 各关节"角度 → 编码器"的符号（实测反推：J3 ≠ 其余）
+_JOINT_SIGN = np.array([1.0, 1.0, -1.0, 1.0, 1.0, 1.0])
+
+
+def _print_calibration_diag(angles_deg, encoders):
+    """从（角度, 编码器）反推固件里的逐关节零点，判断校准状态。
+
+    固件的映射是： angle = sign · (零点编码器 − encoder) / (4096/360)
+    所以 零点编码器 = encoder + sign · angle · (4096/360)。
+
+    如果六个关节的零点编码器都≈2048（舵机中位），说明固件里**没有任何
+    逐关节零点偏移**。这有两种可能，光看数字分不开：
+        (a) 从来没做过零位校准；
+        (b) 装配时就把"舵机中位"和"机械零位"对齐了（那就不需要偏移）。
+    唯一能分辨的办法：把手臂摆到机械零位，看 get_angles() 是不是全 0。
+    """
+    implied = encoders + _JOINT_SIGN * angles_deg * _COUNTS_PER_DEG
+    dev = implied - _SERVO_MID
+    print("         校准诊断（反推：每个关节被固件当作 0° 的编码器值）")
+    print(f"           {'关节':<5}{'编码器':>7}{'角度(°)':>10}{'反推零点':>10}")
+    for i in range(6):
+        print(f"           J{i + 1:<4}{encoders[i]:7.0f}{angles_deg[i]:10.2f}"
+              f"{implied[i]:10.1f}")
+    if np.all(np.abs(dev) <= 3.0):
+        print(f"          → 六个关节全是舵机中位 {_SERVO_MID:.0f}，"
+              f"固件里没有逐关节零点偏移。")
+        print(f"           要么没做过校准，要么装配时已对齐。"
+              f"把手臂摆到机械零位看角度是否全 0 即可判定。")
+    else:
+        print(f"          → 存在逐关节偏移（最大偏离中位 {np.abs(dev).max():.0f} 个计数"
+              f" ≈ {np.abs(dev).max() / _COUNTS_PER_DEG:.1f}°），说明固件写过校准。")
+
+
+# ======================================================================
 def main():
     section("真机（myCobot 280）· 只读自检")
 
@@ -169,6 +205,9 @@ def main():
             print(f"           大概率没做零位校准，真机运动学之前必须先校准。")
         if raw.gripper is not None:
             print(f"         提示：夹爪角度 {raw.gripper}° 是实测值，可用来确认夹爪通不通。")
+
+        if raw.encoders is not None:
+            _print_calibration_diag(a, np.asarray(raw.encoders, float))
     except Exception as e:            # noqa: BLE001
         check("只读读取", False, f"{type(e).__name__}: {e}")
 
