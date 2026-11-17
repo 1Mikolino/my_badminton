@@ -1,0 +1,8 @@
+numpy==2.1.3
+PyYAML==6.0.3
+matplotlib==3.10.8
+mujoco==3.15.0
+
+# 接真机才需要（仿真部分不依赖它）
+pymycobot==4.0.7
+pyserial==3.5
