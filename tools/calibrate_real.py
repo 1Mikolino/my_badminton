@@ -1,0 +1,276 @@
+# -*- coding: utf-8 -*-
+"""myCobot 280 零位校准工具。
+
+为什么直接操作 pymycobot、不走 RealBackend 的运动闸门：
+    校准是打开闸门的**前置条件**，闸门不该管维修操作。
+    所以本工具用**必须手输的确认词**当安全措施，而不是 allow_motion。
+
+用法（三条都需要你在终端里手输确认词）：
+
+    python tools/calibrate_real.py --status      # 只读：看当前角度/编码器/上电/夹爪
+    python tools/calibrate_real.py --zero-test   # 慢速回到全 0，用来判断"到底校没校过"
+    python tools/calibrate_real.py --write       # 松闸 → 你手摆零位 → 写零点（写舵机 EEPROM）
+
+先跑 --zero-test：
+    如果机械臂跑到全 0 之后是**一条竖直直线**（描述见下），说明它本来就是校准好的，
+    不需要 --write。如果姿态是歪的/折的，才需要 --write。
+
+--write 做的事（对应官方校准流程）：
+    power_on → focus_all_servos → release_all_servos
+      ← 你用手把 6 个关节摆到机械零位
+    focus_all_servos → set_servo_calibration(1..6) → power_off/on
+    set_servo_calibration 的固件语义是「把该关节当前编码器值当作 0°」（pymycobot 原文档
+    原文：*The current position of the calibration joint actuator is the angle zero point*），
+    写入后掉电仍然有效。
+
+⚠ 本工具会让机械臂运动 / 写舵机 EEPROM。跑之前：清空周围、手放在电源开关旁。
+"""
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src" / "simulation"))
+sys.path.insert(0, str(ROOT / "src"))
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+from config import load_yaml
+
+ZERO_POSE_HELP = """
+机械零位长什么样（myCobot 280）：
+  J1  底座转向"正前方"（与底座正面同向）
+  J2  大臂竖起
+  J3  小臂与大臂共线 —— 整条臂是直的，不是折的
+  J4  绕小臂轴自转，按关节侧面的刻线/小孔对齐
+  J5  腕部不折（与小臂同轴）
+  J6  末端自转，按刻线/小孔对齐（装了夹爪就对齐夹爪基准位）
+
+一句话判断：J2/J3 摆对之后，从底座到末端应该是**一条竖直直线**。
+"""
+
+
+# ======================================================================
+def open_arm(cfg):
+    try:
+        from pymycobot import MyCobot280
+    except ImportError:
+        sys.exit("需要 pymycobot：pip install pymycobot")
+    try:
+        return MyCobot280(str(cfg["port"]), str(cfg["baud"]),
+                          timeout=float(cfg.get("timeout", 0.5)))
+    except Exception as e:            # noqa: BLE001
+        sys.exit(f"打不开串口 {cfg['port']}@{cfg['baud']}：{e}\n"
+                 f"  检查：线插好没、是否被 MyStudio/别的脚本占用、机械臂是否上电。")
+
+
+def read_state(mc, label=""):
+    angles = mc.get_angles()
+    encs = mc.get_encoders()
+    if angles is None or encs is None:
+        print(f"  读不到数据（angles={angles}, encoders={encs}）")
+        return None, None
+    if label:
+        print(f"  {label}")
+    print(f"    {'关节':<5}{'角度(°)':>10}{'编码器':>9}")
+    for i in range(6):
+        print(f"     J{i + 1:<4}{angles[i]:10.2f}{encs[i]:9.0f}")
+    return np.asarray(angles, float), np.asarray(encs, float)
+
+
+def wait_until_still(mc, timeout=25.0, tol=0.6):
+    """等机械臂停下来（连续两次读数几乎不变）。"""
+    t0 = time.time()
+    prev = mc.get_angles()
+    while time.time() - t0 < timeout:
+        time.sleep(0.25)
+        cur = mc.get_angles()
+        if cur is None or prev is None:
+            continue
+        if np.max(np.abs(np.asarray(cur) - np.asarray(prev))) < tol:
+            return np.asarray(cur, float)
+        prev = cur
+    return None
+
+
+def confirm(prompt, word):
+    print()
+    print(prompt)
+    got = input(f"确认请输入 {word} （直接回车取消）：").strip()
+    if got != word:
+        sys.exit("已取消，未做任何操作。")
+    return True
+
+
+# ======================================================================
+def cmd_status(mc, cfg):
+    print("=" * 70)
+    print(f"只读状态  {cfg['port']}@{cfg['baud']}")
+    print("=" * 70)
+    print(f"  上电: {mc.is_power_on()}")
+    print(f"  夹爪: {mc.get_gripper_value()}")
+    print(f"  自由模式(free mode): {mc.is_free_mode()}")
+    read_state(mc, "当前位姿")
+
+
+def cmd_zero_test(mc, cfg, speed):
+    print("=" * 70)
+    print("零位测试：慢速移动到全 0 关节角，用来判断是否已校准")
+    print("=" * 70)
+    start, _ = read_state(mc, "移动前")
+    if start is None:
+        return
+    confirm(f"""接下来机械臂会分两段以 speed={speed} 慢速移动到关节角全 0：
+  第一段只走一半（先让你看方向对不对），确认后再走到底。
+  · 请先清空机械臂周围、把手放在电源开关旁；
+  · 如果动作方向明显不对（往下压、要撞桌子），立刻断电。
+
+  注意：J2 现在读 {start[1]:.1f}°，走到 0 是 {abs(start[1]):.0f}° 的大动作 —— 所以分两段。""",
+            "MOVE")
+
+    mc.power_on()
+    mc.focus_all_servos()
+    time.sleep(0.3)
+    print("\n  5 秒后开始…… (Ctrl+C 可中止)")
+    for i in range(5, 0, -1):
+        print(f"  {i}", end="", flush=True)
+        time.sleep(1.0)
+    print()
+
+    # ---- 第一段：走一半 ----
+    half = (start * 0.5).tolist()
+    print(f"  第一段 → 一半位置 {np.round(half, 1).tolist()}")
+    mc.send_angles(half, speed)
+    if wait_until_still(mc) is None:
+        print("  ⚠ 停不下来，请到现场看一眼。")
+        read_state(mc, "当前")
+        return
+    mid, _ = read_state(mc, "第一段完成")
+
+    # ---- 第二段：走到底 ----
+    print()
+    print("  看一下刚才的动作：它是往「变直 / 竖起来」的方向走吗？")
+    print("  如果是往桌子/机身里压，现在按 Ctrl+C 或直接断电。")
+    input("  确认继续走到底，按回车……")
+
+    print("  第二段 → 全 0")
+    mc.send_angles([0, 0, 0, 0, 0, 0], speed)
+    final = wait_until_still(mc)
+    print()
+    if final is None:
+        print("  ⚠ 15 秒内没有停下（可能被卡住或速度太慢），请到现场看一眼。")
+        read_state(mc, "当前")
+        return
+    angles, _ = read_state(mc, "移动后")
+
+    dev = np.abs(angles).max()
+    print()
+    print("=" * 70)
+    if dev <= 2.0:
+        print("结论：指令是全 0，实测也是全 0（各关节偏差 < 2°）")
+        print("  现在去看机械臂的姿态是不是一条竖直直线：")
+        print("    是  → 这台已经校准好，不需要 --write，直接去做 IK。")
+        print("    不是 → 编码器 0 点≠机械零位，需要跑 --write 重写零点。")
+    else:
+        print(f"结论：指令是全 0，但读回偏差最大 {dev:.2f}°，没到目标姿态。")
+        print("  可能被限位/障碍挡住，或舵机有问题 —— 先到现场看一眼。")
+    print("=" * 70)
+
+
+def cmd_write(mc, cfg):
+    print("=" * 70)
+    print("写零点（会修改舵机 EEPROM）")
+    print("=" * 70)
+    print(ZERO_POSE_HELP)
+    confirm("""这一步会：
+  1) 让所有舵机松闸（机械臂会变软，必须有手托住）；
+  2) 由你把它摆到机械零位；
+  3) 把当前编码器值写为各关节的 0°（掉电保留）。
+  摆错位置 = 所有角度一起偏，但可以重跑本工具纠正。""", "CALIBRATE")
+
+    mc.power_on()
+    mc.focus_all_servos()
+    time.sleep(0.5)
+
+    print()
+    input("  托住机械臂，然后按回车松闸……")
+    mc.release_all_servos()
+    time.sleep(0.5)
+    print("  已松闸。请用手把 6 个关节摆到零位（见上面的说明）。")
+    print("  摆的过程中可以随时读一下当前角度参考：")
+    read_state(mc, "当前（松闸状态）")
+
+    input("\n  摆好并保持不动后，按回车锁住舵机……")
+    mc.focus_all_servos()
+    time.sleep(1.0)
+    angles, encs = read_state(mc, "锁住后的读数（此时角度还是旧零点算的，不用管）")
+
+    got = input("\n  确认把当前位置写为 0°？输入 WRITE ：").strip()
+    if got != "WRITE":
+        sys.exit("已取消：没有写入任何东西（舵机已重新锁住）。")
+
+    print("\n  写入中……")
+    for j in range(1, 7):
+        try:
+            mc.set_servo_calibration(j)
+            print(f"    J{j} 已写入")
+        except Exception as e:        # noqa: BLE001
+            print(f"    J{j} 写入失败：{type(e).__name__}: {e}")
+        time.sleep(0.35)
+
+    print("\n  断电重启使其生效……")
+    mc.power_off()
+    time.sleep(1.5)
+    mc.power_on()
+    time.sleep(1.0)
+
+    final, _ = read_state(mc, "重启后的读数")
+    if final is None:
+        print("  ⚠ 重启后读不到数据，请重新插拔 USB 再跑 --status。")
+        return
+    dev = np.abs(final).max()
+    print()
+    if dev <= 3.0:
+        print(f"  ✅ 校准成功：现在六轴读数最大偏差 {dev:.2f}°（应全 ≈ 0）")
+        print(f"     接着跑 python tests/check_real.py 做一次回归确认。")
+    else:
+        print(f"  ⚠ 写入后读数仍偏离 0 最大 {dev:.2f}°，可能没写进去。")
+        print(f"     重跑 --write；若一直不行，可能是舵机固件/限位问题。")
+
+
+# ======================================================================
+def main():
+    ap = argparse.ArgumentParser(description="myCobot 280 零位校准工具")
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--status", action="store_true", help="只读状态")
+    g.add_argument("--zero-test", action="store_true", help="慢速回全 0，判断是否已校准")
+    g.add_argument("--write", action="store_true", help="松闸→手摆零位→写零点")
+    ap.add_argument("--speed", type=int, default=20, help="移动速度 1~100（默认 20）")
+    args = ap.parse_args()
+
+    cfg = load_yaml(ROOT / "config" / "hardware.yaml")
+    mc = open_arm(cfg)
+    try:
+        if args.status:
+            cmd_status(mc, cfg)
+        elif args.zero_test:
+            cmd_zero_test(mc, cfg, args.speed)
+        else:
+            cmd_write(mc, cfg)
+    except KeyboardInterrupt:
+        print("\n\n  已中断（Ctrl+C）。舵机保持当前状态，没有写任何东西。")
+        return 130
+    finally:
+        mc.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
