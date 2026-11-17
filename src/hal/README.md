@@ -8,10 +8,10 @@
         ▼
    RobotHAL（本目录 base.py 定义的接口）
         │
-   ┌────┴────┐
-   ▼         ▼
-SimBackend  RealBackend
-(MuJoCo)    (myCobot + 底盘 + 相机) ← 待实现
+   ┌────┴──────┐
+   ▼           ▼
+SimBackend   RealBackend
+(MuJoCo，完整) (myCobot 280，骨架 + 只读通道，运动被安全闸门挡着)
 ```
 
 ## 接口一览（`base.py`）
@@ -36,43 +36,40 @@ SimBackend  RealBackend
 - 真机 myCobot 提供 `send_angles(angles, speed)`，天然就是"目标角 + 速度"；
 - **力矩接口两边不通用**（真机不接受力矩），所以放在后端内部实现。
 
-## 写一个 RealBackend 需要做什么
+## RealBackend 现状：哪些做了、哪些故意没做
 
-```python
-# src/hal/real_backend.py（伪代码）
-from pymycobot import MyCobot280
-from hal.base import RobotHAL, ArmState, ChassisState
+连接参数在 `config/hardware.yaml`（`port: COM3`、`baud: 115200`、`ctrl_hz: 50`）。
 
-class RealBackend(RobotHAL):
-    def __init__(self, cfg):
-        self.arm = MyCobot280("/dev/ttyUSB0", 115200)
-        self.cam = BallTracker(cfg)        # 你的视觉方案
-        ...
+**已经能用的（只读，不会让机械臂动）：**
 
-    @property
-    def dt(self): return 1.0 / 125         # 真机控制周期
+| 能力 | 接口 |
+|---|---|
+| 打开/关闭串口、保持 50 Hz 节拍 | `RealBackend(cfg)` / `step()` / `close()` |
+| 读 6 轴原始角度（度）、编码器、夹爪、上电状态 | `read_arm_raw(side, full=True)` |
+| 读上电状态、夹爪角度 | `is_power_on()` / `read_gripper()` |
 
-    def step(self):
-        time.sleep(self.dt)                # 等下一个控制节拍
+**故意没做、一律明确报错的：**
 
-    def ball_state(self):
-        return self.cam.estimate()         # 相机 → 3D 位置 + 速度
+| 通道 | 现状 | 为什么这样处理 |
+|---|---|---|
+| `read_arm()` | `NotImplementedError` | 6 轴 → 3 自由度 `[yaw, pitch, ext]` 还没标定；返回假位姿比报错危险得多 |
+| `command_arm_joints()` / `reset()` | `MotionNotAllowed`（闸门） | `allow_motion: false` 时**在碰硬件之前**就抛异常，一个字节都不发 |
+| `ball_state()` | `NotConnected` | 视觉没接；构造时传 `camera=回调` 即可接入 |
+| `read_chassis()` / `command_chassis_velocity()` | `NotConnected` | 没有底盘硬件，只有一台固定安装的机械臂 |
 
-    def set_ball_state(self, pos, vel):
-        raise NotImplementedError("真机不能直接设置球的状态")
+打开 `allow_motion: true` 之前必须先完成：① 零位校准 ② 6 轴逆解 + 3→6 轴映射 ③ 确认净空。
+即使打开了闸门，`command_arm_joints()` 也仍然是 `NotImplementedError` —— 闸门只是"允许动"，
+不代表"知道怎么动"。
 
-    def command_arm_joints(self, side, q_target, v_max):
-        # 6-DOF 逆解 → 6 个关节角 → 只取前 3 个 / 或全部 6 个
-        angles6 = six_dof_ik(q_target)
-        speed = int(np.degrees(min(v_max[:2])) * 100)   # 换算成 pymycobot 的 speed
-        self.arm.send_angles(angles6, speed)
-```
+**还需要自己写的就是这三件事**（对应项目 README 的“接真机缺口”）：
 
-**必须先解决的三个问题**（见项目 README 的“接真机缺口”）：
+1. **感知**：把相机 + 球检测包成 `camera=...` 回调传给构造函数；
+2. **6 自由度逆解**：`[yaw, pitch, ext]` → 6 个关节角（myCobot 280 没有移动副，
+   `ext` 得用姿态或"够不够得到"来折算，这是最需要想清楚的一步）；
+3. **可达尺寸**：仿真 reach = 0.90 m，实机只有 **0.28 m**，`arm.yaml` 的 `link_length` 要换。
 
-1. **感知**：`ball_state()` 现在返回仿真真值，真机要换成相机 + 球检测
-2. **6 自由度逆解**：仿真里只有 3 个关节（yaw/pitch/伸缩），myCobot 是 6 轴
-3. **可达尺寸**：仿真 reach = 0.90 m，实机 myCobot 280 只有 **0.28 m**
+真机 `send_angles(angles, speed)` 的 `speed` 换算等写到那一步时再定（pymycobot 的 speed 是 0~100，
+不是 rad/s，需要标定对应关系）。
 
 ## 实测到的真机（2026.11.17 探测，全部只读查询，没让机械臂动）
 
@@ -95,5 +92,10 @@ class RealBackend(RobotHAL):
 ## 自检
 
 ```bash
-python tests/check_hal.py     # 接口一致性 + 与直接调用 MuJoCo 的结果对齐
+python tests/check_hal.py     # 仿真后端：接口一致性 + 与直接调用 MuJoCo 的结果对齐（20 项）
+python tests/check_real.py    # 真机后端：只读自检（24 项；没接机械臂自动 SKIP，退出码仍为 0）
 ```
+
+`check_real.py` 里最关键的一项是**闸门 tripwire**：把 `_mc` 换成一个"一碰就记录"的替身，
+然后调用 `command_arm_joints()` / `reset()`，断言异常被抛出**并且替身一次都没被访问** ——
+即"拦下时真的一个字节都没发给机械臂"。这比只断言异常类型强得多。

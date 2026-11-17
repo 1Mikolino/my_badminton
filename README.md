@@ -85,8 +85,9 @@ M3 之后没有停在"能估轨迹"，而是继续把整条闭环用 MuJoCo 搭�
 | 5 | 单球闭环击球（感知→估计→规划→执行→回球） | `agent.py`、`return_shot.py`、`serve.py` | `check_single.py`（12） | ✅ |
 | 6 | 双人对战 + 裁判 + 数据导出 | `pipeline/match.py`、`pipeline/train.py`、`referee.py` | `check_match.py`（19） | ✅ |
 | 7 | 硬件抽象层 HAL（算法层与 MuJoCo 解耦） | `src/hal/*` | `check_hal.py`（20） | ✅ |
+| 8 | 真机接入（只读骨架 + 运动安全闸门） | `src/hal/real_backend.py`、`config/hardware.yaml` | `check_real.py`（24，无硬件自动 SKIP） | ✅ |
 
-**全仓回归：12 个自检脚本、共 202 项检查、0 失败。**
+**全仓回归：13 个自检脚本 —— 12 个仿真脚本共 202 项 + 1 个真机脚本 24 项（不接机械臂时自动 SKIP），0 失败。**
 
 ```bash
 # 一次跑完（PowerShell）
@@ -106,6 +107,8 @@ Get-ChildItem tests\check_*.py | ForEach-Object { D:\python\python.exe $_.FullNa
 - 阶段 7 HAL：速度指令 0.60 m/s 实测跟到 **0.596 m/s**（误差 0.7%）；关节目标误差 ~1e-9；
   外部瞬移后速度尖峰 **0.627 rad/s**（回归测试，修复前是 21 rad/s）；
   物理步进 0.095 ms/步，是 8 ms 步长的 **84 倍余量**。
+- 阶段 8 真机（COM3 @ 115200，只读，机械臂全程没动）：读到 6 轴角度 (36.29, 137.1, −8.34, −41.74,
+  −63.36, 0.0)°、6 个编码器、夹爪 90°、已上电；运动指令被闸门拦下且**零串口访问**；24/24 通过。
 
 ### 阶段 7 的 HAL 做了什么
 
@@ -138,14 +141,21 @@ Get-ChildItem tests\check_*.py | ForEach-Object { D:\python\python.exe $_.FullNa
 
 ## 接真机还有哪些缺口
 
-现在**不能**直接接机械臂，缺的是四件事（按阻塞程度排序）：
+真机侧**已有**：`src/hal/real_backend.py`（只读骨架）、`config/hardware.yaml`（COM3 / 115200 / 50 Hz）、
+`tests/check_real.py`（24 项）。能把串口、6 轴角度、编码器、夹爪、上电状态全读出来。
+
+但**还不能让它动**：`allow_motion: false` 是一道硬闸门，运动指令在碰硬件之前就被拦下（有 tripwire 测试作证）。
+要打开闸门，必须先解决下面四件事（按阻塞程度排序）：
 
 | 缺口 | 现状 | 需要做的 |
 | --- | --- | --- |
-| **感知** | `SimBackend.ball_state()` 返回 MuJoCo 真值 | 相机 + 羽毛球检测 → 3D 位置/速度；`RealBackend.ball_state()` 换掉真值 |
-| **逆解维度** | 仿真 3 自由度（偏航/俯仰/伸缩） | myCobot 280 是 6 轴，要写 6-DOF IK 并把 3 维目标映射到 6 关节 |
-| **可达尺寸** | 仿真 reach = 0.90 m | 实机 myCobot 280 只有 **0.28 m**；`arm.yaml` 的 `link_length` + XML 两处一起改 |
-| **实时调度** | 控制周期由 `mj_step` 驱动 | 真机要固定节拍（`dt = 1/125`）+ 通讯延迟补偿；现有 8 ms 步长下物理步进实测 0.095 ms、完整闭环一步约 0.68 ms，余量够 |
+| **零位校准** | J2 读到 137°，超出 myCobot 280 公开的 −135°~90°；固件限位是通用舵机限位 | 用 MyStudio 做零位校准，再确认每个关节的角度与实机姿态一致 |
+| **逆解维度** | 仿真 3 自由度（偏航/俯仰/伸缩），实机 6 轴 | 写 6-DOF IK，并把 `[yaw, pitch, ext]` 映射到 6 个关节；`ext` 没有移动副，得用姿态折算 |
+| **感知** | `RealBackend.ball_state()` 抛 `NotConnected` | 相机 + 羽毛球检测 → 3D 位置/速度，包成 `camera=回调` 传给构造函数 |
+| **可达尺寸** | 仿真 reach = 0.90 m | 实机只有 **0.28 m**；`arm.yaml` 的 `link_length` + XML 两处一起改 |
+
+**实时调度这一项已经验证过了**：仿真 8 ms 步长下物理步进 0.095 ms、完整闭环一步约 0.68 ms；
+真机侧 `dt = 1/50 = 20 ms`（串口单次往返约 3 ms），节拍由 `RealBackend.step()` 维持。
 
 另有一个**仿真里的已知短板**（不是 HAL 问题）：回球目标固定打远端角落，对手要 1.0 s 才到位、
 实际只给了约 0.6 s，所以平均对打只有 0.3–0.9 拍。要打出多拍来回，需要加**预判性回位**。
