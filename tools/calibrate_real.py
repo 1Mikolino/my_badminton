@@ -88,11 +88,21 @@ def open_arm(cfg):
                  f"  检查：线插好没、是否被 MyStudio/别的脚本占用、机械臂是否上电。")
 
 
+def _looks_ok(v, n=6):
+    """pymycobot 拿不到应答时返回 -1（或 None），这里统一判一下。"""
+    return isinstance(v, (list, tuple)) and len(v) >= n
+
+
 def read_state(mc, label=""):
     angles = mc.get_angles()
     encs = mc.get_encoders()
-    if angles is None or encs is None:
-        print(f"  读不到数据（angles={angles}, encoders={encs}）")
+    if not (_looks_ok(angles) and _looks_ok(encs)):
+        print(f"  ✗ 读不到数据（get_angles={angles!r}, get_encoders={encs!r}）")
+        print("    返回 -1 就是「没有应答」。最常见的原因，按顺序排查：")
+        print("      1) M5Stack 屏幕上是否选中了 USB UART 并按了 OK？")
+        print("      2) 屏幕上 Atom 是否显示 ok？（不是 ok 说明 Basic 和 Atom 没通）")
+        print("      3) 串口是否被别的程序占着（MyStudio / 另开的终端）？")
+        print("      4) USB 线是否插在底座那个口（不是 Atom 上那个）？")
         return None, None
     if label:
         print(f"  {label}")
@@ -267,6 +277,8 @@ def cmd_status(mc, cfg):
     print("=" * 70)
     print(f"只读状态  {cfg['port']}@{cfg['baud']}")
     print("=" * 70)
+    print("  ⚠ 先看一眼 M5Stack 屏幕：USB UART 已选中、Atom 显示 ok，舵机才是真锁住的")
+    print(f"      （软件只能读出 is_power_on，判断不了屏幕模式）")
     print(f"  上电: {mc.is_power_on()}")
     print(f"  夹爪: {mc.get_gripper_value()}")
     print(f"  自由模式(free mode): {mc.is_free_mode()}")

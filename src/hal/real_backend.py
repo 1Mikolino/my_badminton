@@ -200,10 +200,12 @@ class RealBackend(RobotHAL):
         self._check_side(side)
         self._ensure_open()
         angles = self._mc.get_angles()
-        if angles is None or len(angles) != 6:
+        if not isinstance(angles, (list, tuple)) or len(angles) != 6:
             raise ConnectionError(
-                f"读关节角失败（返回 {angles!r}）。检查：线插紧了吗、"
-                f"{self.port} 是否被别的程序占用、机械臂是否上电。")
+                f"读关节角失败（get_angles 返回 {angles!r}；-1 表示没有应答）。\n"
+                f"  按顺序排查：① M5Stack 屏幕选中 USB UART 并按 OK "
+                f"② 屏幕 Atom 显示 ok ③ {self.port} 是否被别的程序占用 "
+                f"④ 机械臂是否上电")
         out = RawArmReading(angles_deg=np.asarray(angles, dtype=float))
         if full:
             out.encoders = self._maybe(self._mc.get_encoders)

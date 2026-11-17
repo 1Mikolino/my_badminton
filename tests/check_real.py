@@ -170,9 +170,22 @@ def main():
     check("打开串口", True, f"{cfg['port']}@{cfg['baud']}，"
                             f"dt = {rb.dt * 1000:.1f} ms（{1 / rb.dt:.0f} Hz）")
 
+    # 先探一下"到底有没有人应答"。pymycobot 拿不到应答时返回 -1。
+    # 这不属于代码缺陷，而是"机械臂没进入 USB UART 远程模式"（人在屏幕上的操作），
+    # 所以判 SKIP 而不是 FAIL —— 和"没插线"是同一类情况。
     try:
         power = rb.is_power_on()
-        check("机械臂已上电", bool(power), f"is_power_on = {power}")
+    except Exception:                 # noqa: BLE001
+        power = None
+    if power not in (0, 1):
+        skip("机械臂没有应答（不在 USB UART 远程模式）",
+             f"is_power_on = {power!r}（-1 = 没有应答）。请在 M5Stack 屏幕上选中\n"
+             f"         USB UART 并按 OK，等 Atom 显示 ok 后重跑本脚本。")
+        rb.close()
+        return _summary()
+
+    try:
+        check("机械臂已上电", power == 1, f"is_power_on = {power}")
 
         raw = rb.read_arm_raw("left", full=True)
         a = raw.angles_deg
