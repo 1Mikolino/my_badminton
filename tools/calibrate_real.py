@@ -5,25 +5,33 @@
     校准是打开闸门的**前置条件**，闸门不该管维修操作。
     所以本工具用**必须手输的确认词**当安全措施，而不是 allow_motion。
 
-用法（三条都需要你在终端里手输确认词）：
+用法（每条都需要你在终端里手输确认词）：
 
     python tools/calibrate_real.py --status      # 只读：看当前角度/编码器/上电/夹爪
+    python tools/calibrate_real.py --unlock      # 进自由模式，之后可以用手掰动
+    python tools/calibrate_real.py --lock        # 退出自由模式并锁住（停在当前姿态）
     python tools/calibrate_real.py --zero-test   # 慢速回到全 0，用来判断"到底校没校过"
     python tools/calibrate_real.py --write       # 松闸 → 你手摆零位 → 写零点（写舵机 EEPROM）
+
+上电状态下舵机是**力矩锁定**的，用手掰不动，硬掰只会堵转（刺耳声）并磨损齿轮。
+要用手摆姿态，必须先 `--unlock` 进自由模式；`--lock` 会把姿态锁在当前位置。
+（也可以直接断电，但断电后编码器读不到，没法用来做校准 —— 校准必须在锁住的瞬间读编码器。）
 
 先跑 --zero-test：
     如果机械臂跑到全 0 之后是**一条竖直直线**（描述见下），说明它本来就是校准好的，
     不需要 --write。如果姿态是歪的/折的，才需要 --write。
 
 --write 做的事（对应官方校准流程）：
-    power_on → focus_all_servos → release_all_servos
+    power_on → set_free_mode(1)（自由模式，可手掰）
       ← 你用手把 6 个关节摆到机械零位
-    focus_all_servos → set_servo_calibration(1..6) → power_off/on
+    set_free_mode(0) → focus_all_servos（锁住并在当前姿态保持）
+    set_servo_calibration(1..6) → power_off/on
     set_servo_calibration 的固件语义是「把该关节当前编码器值当作 0°」（pymycobot 原文档
     原文：*The current position of the calibration joint actuator is the angle zero point*），
     写入后掉电仍然有效。
 
-⚠ 本工具会让机械臂运动 / 写舵机 EEPROM。跑之前：清空周围、手放在电源开关旁。
+⚠ 本工具会让机械臂运动 / 进自由模式 / 写舵机 EEPROM。跑之前：清空周围、手放在电源开关旁。
+   进自由模式的瞬间机械臂会**变软**（像断电一样往下掉），必须先用一只手托住。
 """
 
 import argparse
@@ -100,13 +108,76 @@ def wait_until_still(mc, timeout=25.0, tol=0.6):
     return None
 
 
+def _ask(prompt):
+    """读一行输入。**非交互环境（stdin 关闭/EOF）直接退出，绝不继续。**
+
+    这道保险的作用：任何自动化脚本、CI、或者误在后台跑的时候，
+    工具宁可报错退出，也不可能真的去松闸/写零点。
+    """
+    try:
+        return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        sys.exit("非交互环境或已中断：没有做任何操作。")
+
+
 def confirm(prompt, word):
     print()
     print(prompt)
-    got = input(f"确认请输入 {word} （直接回车取消）：").strip()
+    got = _ask(f"确认请输入 {word} （直接回车取消）：")
     if got != word:
         sys.exit("已取消，未做任何操作。")
     return True
+
+
+def do_unlock(mc):
+    """进自由模式：舵机松力矩，机械臂变得可以手掰。"""
+    mc.power_on()
+    mc.set_free_mode(1)
+    time.sleep(1.2)
+
+
+def do_lock(mc):
+    """退出自由模式并锁住：停在当前姿态保持。"""
+    mc.set_free_mode(0)
+    mc.focus_all_servos()
+    time.sleep(1.2)
+
+
+def cmd_unlock(mc, cfg):
+    print("=" * 70)
+    print("进自由模式（之后可以用手掰动机械臂）")
+    print("=" * 70)
+    print(f"  当前 自由模式 = {mc.is_free_mode()}（0 = 锁死，所以现在掰不动）")
+    confirm("""⚠ 这一步的瞬间机械臂会**变软**，像断电一样往下掉。
+  · 请先用一只手托住机械臂（尤其是现在 z≈15 mm、贴着桌面的姿态）；
+  · 另一只手准备随时断电；
+  · 松手之后它就是软的，你可以随便掰到想要的姿态。""", "UNLOCK")
+
+    do_unlock(mc)
+    free = mc.is_free_mode()
+    print(f"\n  自由模式 = {free}（1 = 已松，可以手掰）")
+    read_state(mc, "松闸后（角度/编码器仍可读，所以能边掰边看）")
+    print()
+    print("  现在用手把它摆到目标姿态，摆好后跑：")
+    print("      python tools\\calibrate_real.py --lock")
+    print("  或直接跑 --write 完成整条校准流程。")
+
+
+def cmd_lock(mc, cfg):
+    print("=" * 70)
+    print("退出自由模式并锁住")
+    print("=" * 70)
+    confirm("""机械臂会在**当前姿态**被锁住并保持。
+  · 确认手已经离开、周围没有障碍；
+  · 锁住后它就掰不动了（这是正常的）。""", "LOCK")
+
+    do_lock(mc)
+    print(f"\n  自由模式 = {mc.is_free_mode()}（0 = 已锁定）")
+    read_state(mc, "锁定后的姿态")
+    print("\n  下一步：")
+    print("      已校准好 → 继续做 IK")
+    print("      想写零点 → python tools\\calibrate_real.py --write")
 
 
 # ======================================================================
@@ -158,7 +229,7 @@ def cmd_zero_test(mc, cfg, speed):
     print()
     print("  看一下刚才的动作：它是往「变直 / 竖起来」的方向走吗？")
     print("  如果是往桌子/机身里压，现在按 Ctrl+C 或直接断电。")
-    input("  确认继续走到底，按回车……")
+    _ask("  确认继续走到底，按回车……")
 
     print("  第二段 → 全 0")
     mc.send_angles([0, 0, 0, 0, 0, 0], speed)
@@ -200,19 +271,18 @@ def cmd_write(mc, cfg):
     time.sleep(0.5)
 
     print()
-    input("  托住机械臂，然后按回车松闸……")
-    mc.release_all_servos()
-    time.sleep(0.5)
-    print("  已松闸。请用手把 6 个关节摆到零位（见上面的说明）。")
+    _ask("  托住机械臂，然后按回车进自由模式（它会立刻变软）……")
+    do_unlock(mc)
+    print(f"  已进入自由模式（is_free_mode = {mc.is_free_mode()}）。")
+    print("  请用手把 6 个关节摆到零位（见上面的说明）。")
     print("  摆的过程中可以随时读一下当前角度参考：")
-    read_state(mc, "当前（松闸状态）")
+    read_state(mc, "当前（自由模式）")
 
-    input("\n  摆好并保持不动后，按回车锁住舵机……")
-    mc.focus_all_servos()
-    time.sleep(1.0)
+    _ask("\n  摆好并保持不动后，按回车锁住舵机……")
+    do_lock(mc)
     angles, encs = read_state(mc, "锁住后的读数（此时角度还是旧零点算的，不用管）")
 
-    got = input("\n  确认把当前位置写为 0°？输入 WRITE ：").strip()
+    got = _ask("\n  确认把当前位置写为 0°？输入 WRITE ：")
     if got != "WRITE":
         sys.exit("已取消：没有写入任何东西（舵机已重新锁住）。")
 
@@ -250,6 +320,8 @@ def main():
     ap = argparse.ArgumentParser(description="myCobot 280 零位校准工具")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--status", action="store_true", help="只读状态")
+    g.add_argument("--unlock", action="store_true", help="进自由模式（可用手掰动）")
+    g.add_argument("--lock", action="store_true", help="退出自由模式并锁住")
     g.add_argument("--zero-test", action="store_true", help="慢速回全 0，判断是否已校准")
     g.add_argument("--write", action="store_true", help="松闸→手摆零位→写零点")
     ap.add_argument("--speed", type=int, default=20, help="移动速度 1~100（默认 20）")
@@ -260,6 +332,10 @@ def main():
     try:
         if args.status:
             cmd_status(mc, cfg)
+        elif args.unlock:
+            cmd_unlock(mc, cfg)
+        elif args.lock:
+            cmd_lock(mc, cfg)
         elif args.zero_test:
             cmd_zero_test(mc, cfg, args.speed)
         else:
