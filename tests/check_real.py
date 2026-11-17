@@ -142,6 +142,56 @@ def main():
           "改 true 之前必须先做零位校准 + 6 轴映射")
 
     # ------------------------------------------------------------------
+    section("【1b】真机笛卡尔指令的软限位（替身客户端，不需要硬件）")
+    # ------------------------------------------------------------------
+    class _FakeArm:
+        """记录 send_coords 的替身：不碰串口，也永远不会让机械臂动。"""
+
+        def __init__(self, coords):
+            self.coords = list(coords)
+            self.sent = []
+
+        def get_coords(self):
+            return list(self.coords)
+
+        def send_coords(self, coords, speed, mode=None):
+            self.sent.append((list(coords), speed, mode))
+            return 1
+
+        def close(self):
+            pass
+
+    cfg_motion = dict(cfg)
+    cfg_motion["allow_motion"] = True          # 只为测限位逻辑；用的是替身，不会动
+    fake = _FakeArm([-1.9, -20.2, 413.3, 83.5, 78.9, -165.5])
+    rb2 = RealBackend(cfg_motion, arm_cfg, mc=fake)
+
+    ok, e = raises(lambda: rb2.command_racket_pose("left", [0.0, 0.0, 0.50]), Exception)
+    check("z 超过上限 412.67 mm → 发送前就被拒绝",
+          ok and isinstance(e, ValueError) and "软限位" in str(e),
+          f"{type(e).__name__}: {str(e).splitlines()[0] if e else ''}")
+    check("被拒时一条 send_coords 都没发出去", not fake.sent,
+          f"已发送 {len(fake.sent)} 条")
+
+    ok, e = raises(lambda: rb2.command_racket_pose("left", [0.0, 0.0, float("nan")]),
+                   Exception)
+    check("目标含 NaN → 拒绝", ok and isinstance(e, ValueError), f"{type(e).__name__}")
+
+    rb2.command_racket_pose("left", [0.0, -0.02, 0.40])
+    sent_ok = (len(fake.sent) == 1
+               and abs(fake.sent[0][0][0] - 0.0) < 1e-6
+               and abs(fake.sent[0][0][2] - 400.0) < 1e-6
+               and fake.sent[0][0][3:] == fake.coords[3:])   # 姿态沿用当前
+    check("合法目标 → 发一次 send_coords，z 换算成 mm、姿态沿用当前", sent_ok,
+          f"发出 {fake.sent[0][0] if fake.sent else '无'}，速度 {fake.sent[0][1] if fake.sent else '-'}")
+
+    # 闸门（用真实配置 allow_motion=false）必须仍然拦住
+    rb3 = RealBackend(cfg, arm_cfg, mc=_FakeArm([0, 0, 300, 0, 0, 0]))
+    ok, e = raises(lambda: rb3.command_racket_pose("left", [0.0, 0.0, 0.30]), Exception)
+    check("allow_motion=false 时笛卡尔指令也被闸门拦住",
+          ok and type(e).__name__ == "MotionNotAllowed", f"{type(e).__name__}")
+
+    # ------------------------------------------------------------------
     section("【2】端口是否存在")
     # ------------------------------------------------------------------
     try:

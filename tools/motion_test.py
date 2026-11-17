@@ -145,9 +145,9 @@ def run_coords_test(mc, dz, speed):
     ret = mc.send_coords(target.tolist(), speed, 1)      # mode 1 = 直线插值
     print(f"  send_coords 返回: {ret!r}")
     c1 = settle_coords(mc)
-    a1 = read_angles(mc)
     time.sleep(0.3)
     c1 = read_coords(mc)
+    a1 = read_angles(mc)
     if c1 is None or a1 is None:
         print("  ✗ 移动后读不到数据，停止。")
         return 1
@@ -159,13 +159,27 @@ def run_coords_test(mc, dz, speed):
     print(f"  实测末端位移 {moved:.2f} mm（目标 {abs(dz):.1f} mm），到位误差 {err:.2f} mm")
     print(f"  关节最大变化 {da:.2f}°")
 
-    # 回原位
-    print("\n  回到起始姿态……")
-    mc.send_coords(c0.tolist(), speed, 1)
-    settle_coords(mc)
-    c2 = read_coords(mc)
-    if c2 is not None:
-        print(f"  回位后与起始的末端差 {float(np.linalg.norm(c2[:3] - c0[:3])):.2f} mm")
+    # 回原位：**用关节角回位，不再发一次笛卡尔坐标**。
+    # 原因（实测）：本机零位 z = 413.3 mm，而 pymycobot 的 coord 上限是 412.67 mm，
+    # 直接 send_coords(起始坐标) 会被客户端校验拦下，人就停在新位置了。
+    print("\n  回到起始姿态（用关节角回位，绕开坐标上限）……")
+    back_ok = True
+    try:
+        mc.send_angles(a0.tolist(), speed)
+        t0 = time.time()
+        while time.time() - t0 < SETTLE_TIMEOUT:
+            time.sleep(0.25)
+            a2 = read_angles(mc)
+            if a2 is not None and float(np.abs(a2 - a0).max()) <= 0.5:
+                break
+    except Exception as e:                                # noqa: BLE001
+        back_ok = False
+        print(f"  ⚠ 回位失败：{type(e).__name__}: {e}")
+    finally:
+        a3, c3 = show(mc, "结束姿态")
+        if a3 is not None:
+            d = float(np.abs(a3 - a0).max())
+            print(f"  与起始姿态的关节差 {d:.2f}°" + ("" if back_ok else "  ⚠ 未回到原位"))
 
     print()
     print("=" * 70)
@@ -179,6 +193,56 @@ def run_coords_test(mc, dz, speed):
     return 0
 
 
+def run_pose(mc, spec, speed):
+    """直接把关节角发到指定值（用于把机械臂摆回某个已知姿态）。"""
+    try:
+        angles = [float(x) for x in spec.replace(" ", "").split(",")]
+    except ValueError:
+        sys.exit(f"--pose 格式不对：{spec!r}，应形如 2.46,-1.31,-0.96,-1.66,108.45,97.29")
+    if len(angles) != 6:
+        sys.exit(f"--pose 需要 6 个角度，收到 {len(angles)} 个")
+
+    from pymycobot.error import RobotLimit
+    lim = RobotLimit().robot_limit["MyCobot280"]
+    lo = np.asarray(lim["angles_min"], float)
+    hi = np.asarray(lim["angles_max"], float)
+    tgt = np.asarray(angles, float)
+    if np.any(tgt < lo) or np.any(tgt > hi):
+        sys.exit(f"目标超出关节限位：\n  目标 {np.round(tgt, 1).tolist()}\n"
+                 f"  允许 {lo.tolist()} ~ {hi.tolist()}")
+
+    print("=" * 70)
+    print("摆到指定关节角")
+    print("=" * 70)
+    power, free = mc.is_power_on(), mc.is_free_mode()
+    print(f"  上电 = {power}，自由模式 = {free}")
+    if power not in (0, 1):
+        sys.exit("  机械臂没有应答（-1）。请先在屏幕上选 USB UART 并按 OK、等 Atom ok。")
+    if power != 1 or free != 0:
+        sys.exit("  需要：已上电（power=1）且不在自由模式（free=0）。")
+
+    a0, _ = show(mc, "当前姿态")
+    if a0 is None:
+        return 1
+    print(f"\n  目标角度: {np.round(tgt, 2).tolist()}")
+    print(f"  变化量  : {np.round(tgt - a0, 2).tolist()}"
+          f"  （最大 {np.abs(tgt - a0).max():.1f}°）")
+    if _ask("\n  确认执行？输入 POSE ：") != "POSE":
+        return 0
+
+    mc.send_angles(tgt.tolist(), speed)
+    t0 = time.time()
+    while time.time() - t0 < 20.0:
+        time.sleep(0.3)
+        a1 = read_angles(mc)
+        if a1 is not None and float(np.abs(a1 - tgt).max()) <= 0.5:
+            break
+    a2, _ = show(mc, "结束姿态")
+    if a2 is not None:
+        print(f"  与目标的关节差 {float(np.abs(a2 - tgt).max()):.2f}°")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="运动闭环测试（小幅、净位移为零）")
     ap.add_argument("--joints", type=str, default="1,2,3,4,5,6",
@@ -189,6 +253,8 @@ def main():
                     help="改测笛卡尔指令 send_coords（末端走 dz 毫米），不动关节")
     ap.add_argument("--dz", type=float, default=-10.0,
                     help="--coords 时末端沿 z 的位移 mm，默认 -10（往下，安全）")
+    ap.add_argument("--pose", type=str, default=None,
+                    help="直接把关节角发到指定值，如 2.46,-1.31,-0.96,-1.66,108.45,97.29")
     args = ap.parse_args()
 
     try:
@@ -214,6 +280,8 @@ def main():
         sys.exit(f"打不开串口 {cfg['port']}@{cfg['baud']}：{e}")
 
     try:
+        if args.pose:
+            return run_pose(mc, args.pose, args.speed)
         if args.coords:
             return run_coords_test(mc, args.dz, args.speed)
         return run(mc, joints, args.delta, args.speed)

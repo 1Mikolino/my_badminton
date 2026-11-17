@@ -94,6 +94,23 @@ class RealBackend(RobotHAL):
         self._allow_motion = bool(self.cfg.get("allow_motion", False))
         self._mc = mc if mc is not None else self._open()
 
+        # 权威限位（pymycobot 的 MyCobot280 限位表）；用于发送前的软限位检查
+        lim = self.cfg.get("limits", {}) or {}
+        self.coords_min = np.asarray(
+            lim.get("coords_min", [-281.45, -281.45, -70.0, -180.0, -180.0, -180.0]),
+            dtype=float)
+        self.coords_max = np.asarray(
+            lim.get("coords_max", [281.45, 281.45, 412.67, 180.0, 180.0, 180.0]),
+            dtype=float)
+        self.angles_min = np.asarray(
+            lim.get("angles_min", [-168.0, -140.0, -150.0, -150.0, -155.0, -180.0]),
+            dtype=float)
+        self.angles_max = np.asarray(
+            lim.get("angles_max", [168.0, 140.0, 150.0, 150.0, 160.0, 180.0]),
+            dtype=float)
+        self.soft_margin_mm = float(self.cfg.get("soft_margin_mm", 5.0))
+        self.default_speed = int(self.cfg.get("speed", 10))
+
         self._t0 = time.perf_counter()
         self._n_steps = 0
 
@@ -236,7 +253,60 @@ class RealBackend(RobotHAL):
         # 闸门打开后才走到这里；6 轴映射仍没实现，所以仍然不动。
         raise NotImplementedError(
             "command_arm_joints: 闸门已开，但 3 自由度 → 6 轴的映射还没实现，\n"
-            "  所以依然不会下发指令。先完成 read_arm() 里列的三件事。")
+            "  所以依然不会下发指令。真机请改用 command_racket_pose()（笛卡尔）。")
+
+    def command_racket_pose(self, side, pos, max_speed=None):
+        """笛卡尔目标 → 固件 send_coords（实测可用，不需要自研 6 轴逆解）。
+
+        Args:
+            pos       : 目标末端位置，**单位 m**，机械臂底座坐标系（x 前/y 左/z 上）
+            max_speed : pymycobot 的速度值 1~100；给向量时取最小分量。
+                        不给就用 config/hardware.yaml 的 speed。
+
+        姿态（rx/ry/rz）沿用当前位姿 —— 现在只控制"去哪"，不控制"朝向哪"。
+        """
+        self._check_side(side)
+        self._require_motion("command_racket_pose（会让机械臂动）")
+        self._ensure_open()
+
+        target_mm = np.asarray(pos, dtype=float).ravel() * 1000.0
+        if target_mm.shape != (3,):
+            raise ValueError(f"目标必须是 3 维 (x, y, z)，收到 {np.shape(pos)}")
+        if not np.all(np.isfinite(target_mm)):
+            raise ValueError(f"目标含 NaN/Inf：{target_mm.tolist()}")
+
+        # 软限位：离硬限位留 soft_margin_mm，把超程挡在发送之前
+        lo = self.coords_min[:3] + self.soft_margin_mm
+        hi = self.coords_max[:3] - self.soft_margin_mm
+        bad = (target_mm < lo) | (target_mm > hi)
+        if np.any(bad):
+            which = ["x", "y", "z"]
+            detail = ", ".join(
+                f"{which[i]}={target_mm[i]:.1f} 越界" for i in range(3) if bad[i])
+            raise ValueError(
+                f"目标 {np.round(target_mm, 1).tolist()} mm 超出软限位（{detail}）；"
+                f"允许范围 x/y/z ∈ {np.round(lo, 1).tolist()} ~ {np.round(hi, 1).tolist()}")
+
+        cur = self._mc.get_coords()
+        if not isinstance(cur, (list, tuple)) or len(cur) < 6:
+            raise ConnectionError(
+                f"读不到当前姿态（get_coords 返回 {cur!r}）。检查屏幕 USB UART / Atom ok。")
+        coords = [float(target_mm[0]), float(target_mm[1]), float(target_mm[2]),
+                  float(cur[3]), float(cur[4]), float(cur[5])]
+
+        if max_speed is None:
+            speed = self.default_speed
+        elif np.isscalar(max_speed):
+            speed = int(max_speed)
+        else:
+            speed = int(np.min(np.abs(np.asarray(max_speed, dtype=float))))
+        speed = max(1, min(100, speed))
+
+        try:
+            return self._mc.send_coords(coords, speed, 1)      # mode 1 = 直线插值
+        except Exception as e:                                  # noqa: BLE001
+            raise ValueError(
+                f"send_coords 被固件/客户端拒绝：{type(e).__name__}: {e}") from e
 
     # ------------------------------------------------------------------
     # RobotHAL：复位
