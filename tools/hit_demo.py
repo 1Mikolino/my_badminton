@@ -122,6 +122,8 @@ def main():
                     help="击球点，底座坐标系 mm，如 120,-20,150")
     ap.add_argument("--place", action="store_true",
                     help="只把末端停到击球点，方便摆球（不会挥击）")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="空挥：不用摆球，直接挥一次并记录轨迹/算精度")
     ap.add_argument("--pre-dy", type=float, default=70.0,
                     help="预挥位置相对击球点的 y 偏移 mm（默认 +70）")
     ap.add_argument("--post-dy", type=float, default=-50.0,
@@ -181,6 +183,81 @@ PLACE_HELP = """
 """
 
 
+def record_path(mc, duration=6.0):
+    """尽量快地轮询末端坐标，记录挥击过程中实际走过的轨迹。
+
+    串口 115200 下 get_coords 一次往返约 3~5 ms，所以采样率大约 150~250 Hz，
+    对一次 0.2~0.4 s 的挥击足够看出形状了。
+    """
+    t0 = time.perf_counter()
+    ts, ps = [], []
+    while time.perf_counter() - t0 < duration:
+        c = read_coords(mc)
+        if c is None:
+            break
+        ts.append(time.perf_counter() - t0)
+        ps.append(np.asarray(c[:3], float).copy())
+        if len(ps) >= 10 and ts[-1] - ts[-10] > 0.4:
+            recent = np.asarray(ps[-10:])
+            if float(np.ptp(recent, axis=0).max()) < 0.5:      # 已停稳
+                break
+    return np.asarray(ts), np.asarray(ps)
+
+
+def analyze_path(ts, ps, point):
+    """把轨迹变成几个能判断成败的数字。"""
+    out = {}
+    if len(ts) < 5:
+        return out
+    dt = np.diff(ts)
+    seg = np.linalg.norm(np.diff(ps, axis=0), axis=1)
+    out["samples"] = len(ts)
+    out["dt_mean_ms"] = float(np.mean(dt) * 1000)
+    out["dt_min_ms"] = float(np.min(dt) * 1000)
+    out["speed_max"] = float(np.max(seg / np.maximum(dt, 1e-6)))        # mm/s
+    out["path_len"] = float(np.sum(seg))
+    d_point = np.linalg.norm(ps - np.asarray(point, float), axis=1)
+    i = int(np.argmin(d_point))
+    out["min_dist"] = float(d_point[i])
+    out["min_dist_t"] = float(ts[i])
+    # 经过目标点附近时的速度
+    j = np.argsort(d_point)[:3]
+    out["speed_near"] = float(np.mean(seg[np.clip(j, 0, len(seg) - 1)]
+                                       / np.maximum(dt[np.clip(j, 0, len(dt) - 1)], 1e-6)))
+    out["end_err"] = float(np.linalg.norm(ps[-1] - np.asarray(point, float)))
+    return out
+
+
+def save_plot(ts, ps, pre, point, post, out_png):
+    """俯视轨迹图，方便肉眼确认挥击路径。"""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+    plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
+    plt.rcParams["axes.unicode_minus"] = False
+    fig, ax = plt.subplots(figsize=(6.4, 6.0))
+    if len(ps):
+        ax.plot(ps[:, 0], ps[:, 1], "-", lw=2.0, color="#2980b9", label="实际轨迹")
+        ax.plot(ps[0, 0], ps[0, 1], "o", ms=7, color="#27ae60", label="起点")
+        ax.plot(ps[-1, 0], ps[-1, 1], "s", ms=7, color="#8e44ad", label="终点")
+    for name, p, c in (("预挥点", pre, "#f39c12"), ("球的位置(虚拟)", point, "#c0392b"),
+                       ("挥击终点", post, "#7f8c8d")):
+        ax.plot(p[0], p[1], "x", ms=12, mew=2.5, color=c, label=name)
+    ax.set_aspect("equal")
+    ax.set_xlabel("x (mm)")
+    ax.set_ylabel("y (mm)")
+    ax.set_title("挥击轨迹（俯视，机械臂底座坐标系）")
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8.5, loc="best")
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=130, bbox_inches="tight")
+    plt.close(fig)
+    return out_png
+
+
 def run(mc, cfg, point, args):
     print("=" * 70)
     print("开环击球 Demo" + ("（摆球模式）" if args.place else ""))
@@ -213,9 +290,12 @@ def run(mc, cfg, point, args):
         print(PLACE_HELP)
         return 0
 
-    # ---------------- ② 摆球 ----------------
-    print(PLACE_HELP)
-    _ask("  球摆好后按回车 → ")
+    # ---------------- ② 摆球（空挥模式跳过） ----------------
+    if args.dry_run:
+        print("\n  ② 空挥模式：不摆球，直接挥一次并记录轨迹……")
+    else:
+        print(PLACE_HELP)
+        _ask("  球摆好后按回车 → ")
 
     # ---------------- ③ 退到预挥位置 ----------------
     print("\n  ③ 慢速退到预挥位置……")
@@ -230,16 +310,17 @@ def run(mc, cfg, point, args):
     print(f"     挥击速度 {args.swing_speed}（越大越快）")
     countdown(3, "挥击")
 
-    # ---------------- ⑤ 挥击 ----------------
-    print("  ⑤ 挥击！")
+    # ---------------- ⑤ 挥击（同时记录轨迹） ----------------
+    print("  ⑤ 挥击！（同时记录实际轨迹）")
     t0 = time.perf_counter()
     try:
         mc.send_coords(post.tolist(), args.swing_speed, 1)
     except Exception as e:                      # noqa: BLE001
         print(f"  ⚠ 挥击指令被拒绝：{type(e).__name__}: {e}")
-    settle(mc, timeout=6.0)
+    ts, ps = record_path(mc, duration=6.0)
     dt = time.perf_counter() - t0
     after = show(mc, "挥击后末端")
+    stats = analyze_path(ts, ps, point)
 
     # ---------------- ⑥ 回原位 ----------------
     print("\n  ⑥ 回原位（用关节角，绕开坐标上限）……")
@@ -255,18 +336,39 @@ def run(mc, cfg, point, args):
     # ---------------- 报告 ----------------
     print()
     print("=" * 70)
-    print(f"  挥击耗时 {dt:.2f} s（含通讯与加减速）")
+    if stats:
+        print(f"  轨迹采样 {stats['samples']} 点，平均间隔 "
+              f"{stats['dt_mean_ms']:.1f} ms（最快 {stats['dt_min_ms']:.1f} ms）"
+              f" → 相当于视觉最多 {1000 / max(stats['dt_mean_ms'], 1e-6):.0f} Hz")
+        print(f"  挥击耗时 {dt:.2f} s，轨迹长 {stats['path_len']:.1f} mm，"
+              f"末端峰值速度 {stats['speed_max'] / 1000:.3f} m/s")
+        print()
+        print(f"  ★ 离目标点最近 {stats['min_dist']:.1f} mm"
+              f"（在挥击后 {stats['min_dist_t'] * 1000:.0f} ms）")
+        print(f"    经过目标点附近时速度 {stats['speed_near'] / 1000:.3f} m/s")
+        print(f"    停在挥击终点，误差 {stats['end_err']:.1f} mm")
+        print()
+        if stats["min_dist"] <= 10.0:
+            print("  结论：轨迹确实穿过了目标点（≤10 mm）——"
+                  "如果那儿有个球，会被板子扫到。")
+        else:
+            print(f"  结论：轨迹离目标点 {stats['min_dist']:.1f} mm，没穿过去。"
+                  f"挥击路径偏了，需要调 --pre-dy / --post-dy。")
+    else:
+        print(f"  挥击耗时 {dt:.2f} s（轨迹采样失败，点太少）")
     if after is not None:
         d = float(np.linalg.norm(after[:3] - post[:3]))
-        print(f"  终点到位误差 {d:.1f} mm")
+        print(f"\n  终点到位误差 {d:.1f} mm")
+
+    png = ROOT / "tests" / "swing_path.png"
+    if save_plot(ts, ps, pre, point, post, png):
+        print(f"  轨迹图已保存 {png}")
+
     print()
-    print("  球被打飞了吗？")
-    print("    打到了 → 这条链路（目标点 → 真的到那儿）在真机上通了")
-    print("    没打到 → 按下面顺序调：")
-    print("      1) 球的高低不对   ：球心要和板子同高，别高过板子")
-    print("      2) 球的横向位置偏 ：把球往挥击路径中间挪一点")
-    print("      3) 只是推了一下   ：加大 --swing-speed（试 40、50）")
-    print("      4) 板子夹不紧     ：先跑 tools/gripper.py --status 看开度")
+    print("  如果真摆了球却没被打到：")
+    print("    · 球心高度要和板子同高，别高过板子、也别低到被桌面挡住")
+    print("    · 球的横向位置要落在挥击路径上（看上面那个'离目标点最近'）")
+    print("    · 只是推了一下 → 加大 --swing-speed（试 40、50）")
     print("=" * 70)
     return 0
 
