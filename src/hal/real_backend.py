@@ -287,6 +287,11 @@ class RealBackend(RobotHAL):
                 f"目标 {np.round(target_mm, 1).tolist()} mm 超出软限位（{detail}）；"
                 f"允许范围 x/y/z ∈ {np.round(lo, 1).tolist()} ~ {np.round(hi, 1).tolist()}")
 
+        # 环境安全盒：pymycobot 的限位不知道周围有墙，必须再过一道人工标定的包络。
+        # 没配置就抛 WorkspaceNotConfigured —— 宁可不能用，也不能靠猜一个"大概安全"的盒子。
+        from hal.safety import check_workspace
+        check_workspace(self.cfg, {"目标": target_mm})
+
         cur = self._mc.get_coords()
         if not isinstance(cur, (list, tuple)) or len(cur) < 6:
             raise ConnectionError(

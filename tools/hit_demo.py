@@ -183,24 +183,33 @@ PLACE_HELP = """
 """
 
 
-def record_path(mc, duration=6.0):
-    """尽量快地轮询末端坐标，记录挥击过程中实际走过的轨迹。
+def record_path(mc, duration=6.0, period=0.010, max_fail=6):
+    """记录挥击过程中末端实际走过的轨迹。
 
-    串口 115200 下 get_coords 一次往返约 3~5 ms，所以采样率大约 150~250 Hz，
-    对一次 0.2~0.4 s 的挥击足够看出形状了。
+    采样率限制在 ~100 Hz（period = 10 ms）：115200 波特率下单次 get_coords
+    往返约 3~5 ms，如果不加间隔地狂发查询，运动过程中会丢应答（返回 -1），
+    整段轨迹就断了——第一版正是这么失败的（图里只剩三个目标点、没有轨迹）。
+    所以这里：限速 + 容忍偶发失败（连续失败超过 max_fail 次才放弃）。
     """
     t0 = time.perf_counter()
     ts, ps = [], []
+    fails = 0
     while time.perf_counter() - t0 < duration:
         c = read_coords(mc)
         if c is None:
-            break
+            fails += 1
+            if fails > max_fail:
+                break
+            time.sleep(period)
+            continue
+        fails = 0
         ts.append(time.perf_counter() - t0)
         ps.append(np.asarray(c[:3], float).copy())
         if len(ps) >= 10 and ts[-1] - ts[-10] > 0.4:
             recent = np.asarray(ps[-10:])
             if float(np.ptp(recent, axis=0).max()) < 0.5:      # 已停稳
                 break
+        time.sleep(period)
     return np.asarray(ts), np.asarray(ps)
 
 
@@ -292,11 +301,22 @@ def run(mc, cfg, point, args):
     print("开环击球 Demo"
           + ("（只摆位）" if args.place else ("（空挥，不摆球）" if args.dry_run else "")))
     print("=" * 70)
-    # 参数校验放最前面：越界/够不到就别去碰硬件
+    # 参数校验放最前面：越界/够不到/不在安全盒内，都别去碰硬件
     pre = point + np.array([0.0, args.pre_dy, 0.0])
     post = point + np.array([0.0, args.post_dy, 0.0])
-    lo, hi = check_limits(cfg, {"击球点": point, "预挥点": pre, "挥击终点": post})
-    check_reach({"击球点": point, "预挥点": pre, "挥击终点": post})
+    targets = {"击球点": point, "预挥点": pre, "挥击终点": post}
+    lo, hi = check_limits(cfg, targets)
+    check_reach(targets)
+    # 环境安全盒：**没有它一律不许动**（pymycobot 的限位不知道周围有墙）
+    from hal.safety import WorkspaceNotConfigured, check_workspace
+    try:
+        wlo, whi = check_workspace(cfg, targets)
+    except WorkspaceNotConfigured as e:
+        print()
+        print(f"  ✗ {e}")
+        print()
+        print("  （这条检查在打开串口之前执行，机械臂没有被碰过。）")
+        return 2
     d_shoulder = {
         "击球点": float(np.linalg.norm(point - SHOULDER_MM)),
         "预挥点": float(np.linalg.norm(pre - SHOULDER_MM)),
@@ -314,9 +334,22 @@ def run(mc, cfg, point, args):
     print(f"    距肩关节 {d_shoulder['击球点']:.0f} mm"
           f"（预挥 {d_shoulder['预挥点']:.0f}，终点 {d_shoulder['挥击终点']:.0f}；"
           f"臂长 {REACH_MM:.0f} mm）")
-    print(f"  软限位                    : {np.round(lo, 1).tolist()} ~ "
+    print(f"  关节/坐标限位            : {np.round(lo, 1).tolist()} ~ "
           f"{np.round(hi, 1).tolist()}")
+    print(f"  环境安全盒（你标定的）    : {np.round(wlo, 1).tolist()} ~ "
+          f"{np.round(whi, 1).tolist()}")
     print(f"  朝向（沿用当前）          : {np.round(orient, 1).tolist()}")
+
+    # ---------------- 任何运动之前都要求人工确认 ----------------
+    # 这一道是硬要求：无论 --place 还是 --dry-run，没有人在终端点头就不许动。
+    # （2026.11.22 事故：--dry-run 没有确认环节，被非交互调用后直接让机械臂动了起来）
+    print()
+    print("  ⚠ 接下来机械臂会移动。请确认：")
+    print("     · 周围净空、目标路径上没有墙/桌子/人")
+    print("     · 手在电源开关旁")
+    if _ask("  确认移动？输入 MOVE ：") != "MOVE":
+        print("  已取消，未移动。")
+        return 0
 
     # ---------------- ① 末端移到参考点 ----------------
     print("\n  ① 末端慢慢移到参考点……")
@@ -397,7 +430,8 @@ def run(mc, cfg, point, args):
             print(f"  结论：轨迹离目标点 {stats['min_dist']:.1f} mm，没穿过去。"
                   f"挥击路径偏了，需要调 --pre-dy / --post-dy。")
     else:
-        print(f"  挥击耗时 {dt:.2f} s（轨迹采样失败，点太少）")
+        print(f"  挥击耗时 {dt:.2f} s，但轨迹采样失败（只拿到 {len(ts)} 点）。")
+        print("  通常是运动时串口丢应答；可重跑一次，或降低 --swing-speed。")
     if after is not None:
         d = float(np.linalg.norm(after[:3] - post[:3]))
         print(f"\n  终点到位误差 {d:.1f} mm")

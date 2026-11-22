@@ -163,6 +163,10 @@ def main():
 
     cfg_motion = dict(cfg)
     cfg_motion["allow_motion"] = True          # 只为测限位逻辑；用的是替身，不会动
+    cfg_motion["workspace"] = {"enabled": True,     # 测试用的安全盒（不是真实标定）
+                              "x_min": -200.0, "x_max": 200.0,
+                              "y_min": -200.0, "y_max": 200.0,
+                              "z_min": 50.0, "z_max": 410.0}
     fake = _FakeArm([-1.9, -20.2, 413.3, 83.5, 78.9, -165.5])
     rb2 = RealBackend(cfg_motion, arm_cfg, mc=fake)
 
@@ -190,6 +194,33 @@ def main():
     ok, e = raises(lambda: rb3.command_racket_pose("left", [0.0, 0.0, 0.30]), Exception)
     check("allow_motion=false 时笛卡尔指令也被闸门拦住",
           ok and type(e).__name__ == "MotionNotAllowed", f"{type(e).__name__}")
+
+    # 环境安全盒：没有它就不许动（2026.11.22 撞墙事故的直接教训）
+    cfg_nobox = dict(cfg)
+    cfg_nobox["allow_motion"] = True
+    cfg_nobox.pop("workspace", None)
+    fake2 = _FakeArm([0, 0, 300, 0, 0, 0])
+    rb4 = RealBackend(cfg_nobox, arm_cfg, mc=fake2)
+    ok, e = raises(lambda: rb4.command_racket_pose("left", [0.0, 0.0, 0.30]), Exception)
+    check("没配置环境安全盒 → 拒绝运动",
+          ok and type(e).__name__ == "WorkspaceNotConfigured",
+          f"{type(e).__name__}: {str(e).splitlines()[0] if e else ''}")
+    check("被安全盒拒绝时一条 send_coords 都没发", not fake2.sent,
+          f"已发送 {len(fake2.sent)} 条")
+
+    cfg_box = dict(cfg_nobox)
+    cfg_box["workspace"] = {"enabled": True,
+                            "x_min": -100.0, "x_max": 100.0,
+                            "y_min": -100.0, "y_max": 100.0,
+                            "z_min": 50.0, "z_max": 250.0}
+    fake3 = _FakeArm([0, 0, 300, 0, 0, 0])
+    rb5 = RealBackend(cfg_box, arm_cfg, mc=fake3)
+    ok, e = raises(lambda: rb5.command_racket_pose("left", [0.0, 0.0, 0.30]), Exception)
+    check("目标在安全盒外 → 拒绝（z=300 超出 50~250）",
+          ok and isinstance(e, ValueError) and "安全盒" in str(e),
+          f"{type(e).__name__}")
+    check("盒外被拒时同样一条都没发", not fake3.sent,
+          f"已发送 {len(fake3.sent)} 条")
 
     # ------------------------------------------------------------------
     section("【2】端口是否存在")
