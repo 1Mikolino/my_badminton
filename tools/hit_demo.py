@@ -156,6 +156,31 @@ def main():
         mc.close()
 
 
+PLACE_HELP = """
+  ─────────────────────────────────────────────────────────────
+  现在只做一件事：**把球摆到板子会扫过的地方**
+
+        侧视图：
+
+              ┌──────────────────  板子（夹在夹爪里）
+              │
+           ┌──┴──┐
+           │ 夹爪 │ ← 末端停在这里（就是 --point 指定的位置）
+           └──┬──┘
+              │
+              │ 手臂
+              ▼
+
+                     ● 球放这里（板子下方/前方一点，用瓶盖垫着）
+                       球心高度 ≈ 板子高度：
+                       高了板子扫不到，低了被桌面挡住
+
+  要点：**不用管任何数字**。末端已经停好了，你看着板子的实际
+        位置把球摆到它正前方/正下方就行，摆稳后回终端按回车。
+  ─────────────────────────────────────────────────────────────
+"""
+
+
 def run(mc, cfg, point, args):
     print("=" * 70)
     print("开环击球 Demo" + ("（摆球模式）" if args.place else ""))
@@ -170,71 +195,78 @@ def run(mc, cfg, point, args):
     start = show(mc, "当前末端")
     if start is None:
         return 1
-    print(f"\n  击球点  : {np.round(point, 1).tolist()} mm")
-    if not args.place:
-        print(f"  预挥点  : {np.round(pre, 1).tolist()} mm")
-        print(f"  挥击终点: {np.round(post, 1).tolist()} mm")
-        print(f"  挥击方向: 沿 −y（横向扫过击球点），速度 {args.swing_speed}")
-    print(f"  软限位  : {np.round(lo, 1).tolist()} ~ {np.round(hi, 1).tolist()}")
+    print(f"\n  参考点（末端会停到这里）: {np.round(point, 1).tolist()} mm")
+    print(f"  软限位                    : {np.round(lo, 1).tolist()} ~ "
+          f"{np.round(hi, 1).tolist()}")
+
+    # ---------------- ① 末端移到参考点 ----------------
+    print("\n  ① 末端慢慢移到参考点……")
+    try:
+        mc.send_coords(point.tolist(), args.approach_speed, 1)
+    except Exception as e:                      # noqa: BLE001
+        sys.exit(f"  ✗ 移动被拒绝：{type(e).__name__}: {e}")
+    settle(mc)
+    show(mc, "末端已停在")
 
     if args.place:
-        print("\n  将把末端移到击球点并保持，方便你把球摆到它下面。")
-        if _ask("  确认？输入 PLACE ：") != "PLACE":
-            return 0
-        mc.send_coords(point.tolist(), args.approach_speed, 1)
-        c = settle(mc)
-        print()
-        show(mc, "到位后末端")
-        print("\n  现在把球放好（球心尽量在末端正下方一点点），摆好后按回车，"
-              "机械臂会退到预挥位置。")
-        _ask("  ")
-        mc.send_coords(pre.tolist(), args.approach_speed, 1)
-        settle(mc)
-        show(mc, "已退到预挥位置")
-        print("\n  下一步直接开打：")
-        print(f"      python tools\\hit_demo.py --point "
-              f"{args.point.replace(' ', '')}")
+        print("\n  摆位完成（不会挥击）。")
+        print(PLACE_HELP)
         return 0
 
-    print("\n  ⚠ 即将：① 慢速退到预挥位置 ② 倒数 ③ 快速扫过击球点")
-    print("     请清空挥击路径上的一切（除了球和它的支架），手放在电源开关旁。")
-    if _ask("  确认开始？输入 HIT ：") != "HIT":
-        return 0
+    # ---------------- ② 摆球 ----------------
+    print(PLACE_HELP)
+    _ask("  球摆好后按回车 → ")
 
-    print("\n  ① 慢速退到预挥位置……")
+    # ---------------- ③ 退到预挥位置 ----------------
+    print("\n  ③ 慢速退到预挥位置……")
     mc.send_coords(pre.tolist(), args.approach_speed, 1)
     settle(mc)
     show(mc, "预挥位置")
+    print(f"     （相对参考点沿 +y 退了 {args.pre_dy:.0f} mm）")
 
+    # ---------------- ④ 倒数 ----------------
+    print(f"\n  ④ 准备挥击：从预挥位置横扫过参考点，到 "
+          f"{np.round(post, 1).tolist()} mm")
+    print(f"     挥击速度 {args.swing_speed}（越大越快）")
     countdown(3, "挥击")
 
-    print(f"  ③ 挥击！→ {np.round(post, 1).tolist()} mm")
+    # ---------------- ⑤ 挥击 ----------------
+    print("  ⑤ 挥击！")
     t0 = time.perf_counter()
-    mc.send_coords(post.tolist(), args.swing_speed, 1)
+    try:
+        mc.send_coords(post.tolist(), args.swing_speed, 1)
+    except Exception as e:                      # noqa: BLE001
+        print(f"  ⚠ 挥击指令被拒绝：{type(e).__name__}: {e}")
     settle(mc, timeout=6.0)
     dt = time.perf_counter() - t0
     after = show(mc, "挥击后末端")
 
-    print("\n  回到起始姿态（用关节角回位）……")
+    # ---------------- ⑥ 回原位 ----------------
+    print("\n  ⑥ 回原位（用关节角，绕开坐标上限）……")
     a0 = mc.get_angles()
     try:
         if _ok(a0):
             mc.send_angles(list(a0), args.approach_speed)
             settle(mc, timeout=8.0)
-    except Exception as e:            # noqa: BLE001
+    except Exception as e:                      # noqa: BLE001
         print(f"  ⚠ 回位失败：{type(e).__name__}: {e}")
     show(mc, "结束末端")
 
+    # ---------------- 报告 ----------------
     print()
     print("=" * 70)
-    print(f"  挥击动作耗时 {dt:.2f} s（含通讯与加减速）")
+    print(f"  挥击耗时 {dt:.2f} s（含通讯与加减速）")
     if after is not None:
         d = float(np.linalg.norm(after[:3] - post[:3]))
         print(f"  终点到位误差 {d:.1f} mm")
-    print("  球被打飞了吗？如果没打到，通常是：")
-    print("    · 球心不在挥击路径上（球的 y 位置偏了）→ 调整 --pre-dy/--post-dy")
-    print("    · 高度不对 → 球心要接近击球点的 z，而不是支架顶面")
-    print("    · 速度太慢（球只是被推了一下）→ 加大 --swing-speed")
+    print()
+    print("  球被打飞了吗？")
+    print("    打到了 → 这条链路（目标点 → 真的到那儿）在真机上通了")
+    print("    没打到 → 按下面顺序调：")
+    print("      1) 球的高低不对   ：球心要和板子同高，别高过板子")
+    print("      2) 球的横向位置偏 ：把球往挥击路径中间挪一点")
+    print("      3) 只是推了一下   ：加大 --swing-speed（试 40、50）")
+    print("      4) 板子夹不紧     ：先跑 tools/gripper.py --status 看开度")
     print("=" * 70)
     return 0
 

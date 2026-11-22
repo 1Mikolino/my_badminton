@@ -91,6 +91,8 @@ def main():
     ap.add_argument("--speed", type=int, default=40, help="速度 0~100（默认 40）")
     ap.add_argument("--torque", type=int, default=None,
                     help="夹持力 150~980（可选，HTS 夹爪才有效）")
+    ap.add_argument("--type", type=int, default=1, choices=[1, 3, 4],
+                    help="夹爪类型：1=自适应(默认) 3=平行 4=柔性")
     args = ap.parse_args()
 
     if args.set is not None and not (0 <= args.set <= 100):
@@ -132,12 +134,22 @@ def main():
                 print(f"  ⚠ 夹持力设置失败（可能不是 HTS 夹爪）：{type(e).__name__}: {e}")
 
         try:
+            gt = args.type if args.type != 1 else None      # 默认值不传，减少兼容风险
             if args.open:
-                mc.set_gripper_value(100, args.speed, 1)
+                if gt is None:
+                    mc.set_gripper_value(100, args.speed)
+                else:
+                    mc.set_gripper_value(100, args.speed, gt)
             elif args.close:
-                mc.set_gripper_state(1, args.speed)
+                if gt is None:
+                    mc.set_gripper_state(1, args.speed)
+                else:
+                    mc.set_gripper_state(1, args.speed, gt)
             else:
-                mc.set_gripper_value(args.set, args.speed, 1)
+                if gt is None:
+                    mc.set_gripper_value(args.set, args.speed)
+                else:
+                    mc.set_gripper_value(args.set, args.speed, gt)
         except Exception as e:          # noqa: BLE001
             sys.exit(f"  夹爪指令被拒绝：{type(e).__name__}: {e}")
 
@@ -156,8 +168,13 @@ def main():
         if v1 is not None and args.close:
             print()
             print(f"  夹住后的开度 = {v1}（这个数就是被夹物体的厚度对应的位置）")
-            print(f"  建议：轻轻拉一下板子确认夹紧；太松就 --set {max(0, v1 - 8)}，"
-                  f"太紧就 --torque 300 再 --close")
+            print()
+            print("  夹不紧时按顺序升级（每次只改一项，改完拉一下试试）：")
+            print(f"    1) 用固定开度强行多夹一点：--set {max(0, v1 - 8)}")
+            print(f"    2) 加大夹持力：            --close --torque 700")
+            print(f"    3) 换夹爪类型：            --close --type 3   （或 4）")
+            print(f"    4) 物理办法（往往最有效）：板子叠两层/换厚一点、")
+            print(f"       夹爪内侧贴橡皮或胶带增加摩擦、板子插得更深")
         return 0
     finally:
         mc.close()
