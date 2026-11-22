@@ -258,28 +258,70 @@ def save_plot(ts, ps, pre, point, post, out_png):
     return out_png
 
 
+def with_orientation(xyz, orient):
+    """send_coords 要 6 个值：位置 3 个 + 朝向 3 个。朝向沿用当前姿态。"""
+    return [float(xyz[0]), float(xyz[1]), float(xyz[2]),
+            float(orient[0]), float(orient[1]), float(orient[2])]
+
+
+# 实测：零位时末端在 [−0.7, −20.1, 413.3] mm 且手臂竖直，
+# 而型号臂长 282 mm，所以肩关节约在 [0, −20, 131] mm。
+SHOULDER_MM = np.array([0.0, -20.0, 131.0])
+REACH_MM = 282.0
+REACH_MIN_MM = 30.0
+
+
+def check_reach(pts):
+    """粗查可达性：目标点离肩关节的距离必须落在 [30, 282] mm 内。
+
+    只靠 pymycobot 的 ±281.45 立方体限位是不够的——立方体角上的点
+    距离肩关节能到 400+ mm，实际够不到，固件那边也会失败。
+    """
+    for name, p in pts.items():
+        d = float(np.linalg.norm(np.asarray(p, float) - SHOULDER_MM))
+        if d > REACH_MM:
+            sys.exit(f"  ✗ {name} {np.round(p, 1).tolist()} mm 距离肩关节 "
+                     f"{d:.0f} mm，超过臂长 {REACH_MM:.0f} mm —— 够不到")
+        if d < REACH_MIN_MM:
+            sys.exit(f"  ✗ {name} {np.round(p, 1).tolist()} mm 距离肩关节只有 "
+                     f"{d:.0f} mm，太近了（<{REACH_MIN_MM:.0f} mm）")
+
+
 def run(mc, cfg, point, args):
     print("=" * 70)
-    print("开环击球 Demo" + ("（摆球模式）" if args.place else ""))
+    print("开环击球 Demo"
+          + ("（只摆位）" if args.place else ("（空挥，不摆球）" if args.dry_run else "")))
     print("=" * 70)
-    # 参数校验放最前面：越界就别去碰硬件
+    # 参数校验放最前面：越界/够不到就别去碰硬件
     pre = point + np.array([0.0, args.pre_dy, 0.0])
     post = point + np.array([0.0, args.post_dy, 0.0])
     lo, hi = check_limits(cfg, {"击球点": point, "预挥点": pre, "挥击终点": post})
+    check_reach({"击球点": point, "预挥点": pre, "挥击终点": post})
+    d_shoulder = {
+        "击球点": float(np.linalg.norm(point - SHOULDER_MM)),
+        "预挥点": float(np.linalg.norm(pre - SHOULDER_MM)),
+        "挥击终点": float(np.linalg.norm(post - SHOULDER_MM)),
+    }
 
     precheck(mc)
 
-    start = show(mc, "当前末端")
-    if start is None:
+    start6 = show(mc, "当前末端")
+    if start6 is None:
         return 1
+    orient = start6[3:]        # 朝向沿用当前姿态
+
     print(f"\n  参考点（末端会停到这里）: {np.round(point, 1).tolist()} mm")
+    print(f"    距肩关节 {d_shoulder['击球点']:.0f} mm"
+          f"（预挥 {d_shoulder['预挥点']:.0f}，终点 {d_shoulder['挥击终点']:.0f}；"
+          f"臂长 {REACH_MM:.0f} mm）")
     print(f"  软限位                    : {np.round(lo, 1).tolist()} ~ "
           f"{np.round(hi, 1).tolist()}")
+    print(f"  朝向（沿用当前）          : {np.round(orient, 1).tolist()}")
 
     # ---------------- ① 末端移到参考点 ----------------
     print("\n  ① 末端慢慢移到参考点……")
     try:
-        mc.send_coords(point.tolist(), args.approach_speed, 1)
+        mc.send_coords(with_orientation(point, orient), args.approach_speed, 1)
     except Exception as e:                      # noqa: BLE001
         sys.exit(f"  ✗ 移动被拒绝：{type(e).__name__}: {e}")
     settle(mc)
@@ -299,7 +341,7 @@ def run(mc, cfg, point, args):
 
     # ---------------- ③ 退到预挥位置 ----------------
     print("\n  ③ 慢速退到预挥位置……")
-    mc.send_coords(pre.tolist(), args.approach_speed, 1)
+    mc.send_coords(with_orientation(pre, orient), args.approach_speed, 1)
     settle(mc)
     show(mc, "预挥位置")
     print(f"     （相对参考点沿 +y 退了 {args.pre_dy:.0f} mm）")
@@ -314,7 +356,7 @@ def run(mc, cfg, point, args):
     print("  ⑤ 挥击！（同时记录实际轨迹）")
     t0 = time.perf_counter()
     try:
-        mc.send_coords(post.tolist(), args.swing_speed, 1)
+        mc.send_coords(with_orientation(post, orient), args.swing_speed, 1)
     except Exception as e:                      # noqa: BLE001
         print(f"  ⚠ 挥击指令被拒绝：{type(e).__name__}: {e}")
     ts, ps = record_path(mc, duration=6.0)
