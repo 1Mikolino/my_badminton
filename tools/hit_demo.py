@@ -138,6 +138,13 @@ def main():
         sys.exit(f"--point 格式不对：{args.point!r}，应形如 120,-20,150")
 
     cfg = load_yaml(ROOT / "config" / "hardware.yaml")
+
+    # ① 先在**不碰硬件**的前提下把所有几何检查做完：
+    #    坐标限位、可达性、环境安全盒。任何一项不过就直接退出，
+    #    串口不会被打开，机械臂收不到一个字节。
+    point = np.array([px, py, pz], dtype=float)
+    plan = validate(cfg, point, args)
+
     try:
         from pymycobot import MyCobot280
     except ImportError:
@@ -149,7 +156,7 @@ def main():
         sys.exit(f"打不开串口 {cfg['port']}@{cfg['baud']}：{e}")
 
     try:
-        return run(mc, cfg, np.array([px, py, pz]), args)
+        return run(mc, cfg, point, args, plan)
     except KeyboardInterrupt:
         print("\n\n  已中断（Ctrl+C）。机械臂停在当前位置。")
         show(mc, "当前")
@@ -296,18 +303,16 @@ def check_reach(pts):
                      f"{d:.0f} mm，太近了（<{REACH_MIN_MM:.0f} mm）")
 
 
-def run(mc, cfg, point, args):
-    print("=" * 70)
-    print("开环击球 Demo"
-          + ("（只摆位）" if args.place else ("（空挥，不摆球）" if args.dry_run else "")))
-    print("=" * 70)
-    # 参数校验放最前面：越界/够不到/不在安全盒内，都别去碰硬件
+def validate(cfg, point, args):
+    """纯计算：限位 + 可达性 + 环境安全盒。**不打开串口、不碰硬件。**
+
+    必须在打开串口之前调用（见 main），否则越界参数会先去占串口。
+    """
     pre = point + np.array([0.0, args.pre_dy, 0.0])
     post = point + np.array([0.0, args.post_dy, 0.0])
     targets = {"击球点": point, "预挥点": pre, "挥击终点": post}
     lo, hi = check_limits(cfg, targets)
     check_reach(targets)
-    # 环境安全盒：**没有它一律不许动**（pymycobot 的限位不知道周围有墙）
     from hal.safety import WorkspaceNotConfigured, check_workspace
     try:
         wlo, whi = check_workspace(cfg, targets)
@@ -316,7 +321,22 @@ def run(mc, cfg, point, args):
         print(f"  ✗ {e}")
         print()
         print("  （这条检查在打开串口之前执行，机械臂没有被碰过。）")
-        return 2
+        sys.exit(2)
+    except ValueError as e:
+        print()
+        print(f"  ✗ {e}")
+        print()
+        print("  （越界在打开串口之前就被拒绝，机械臂没有被碰过。）")
+        sys.exit(2)
+    return pre, post, lo, hi, wlo, whi
+
+
+def run(mc, cfg, point, args, plan):
+    pre, post, lo, hi, wlo, whi = plan
+    print("=" * 70)
+    print("开环击球 Demo"
+          + ("（只摆位）" if args.place else ("（空挥，不摆球）" if args.dry_run else "")))
+    print("=" * 70)
     d_shoulder = {
         "击球点": float(np.linalg.norm(point - SHOULDER_MM)),
         "预挥点": float(np.linalg.norm(pre - SHOULDER_MM)),

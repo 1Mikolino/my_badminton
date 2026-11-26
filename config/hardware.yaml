@@ -22,13 +22,16 @@ gripper_id: 8 # is_torque_gripper 读到的夹爪 id
 # 标定：python tools/workspace.py --help
 # ---------------------------------------------------------------------------
 workspace:
-  enabled: false
-  x_min: null
-  x_max: null
-  y_min: null
-  y_max: null
-  z_min: null
-  z_max: null
+  enabled: true
+  # 2026.11.25 用户实测设定：四个水平方位各 10 cm（±100 mm）。
+  # z 轴用户说不用限制（机械臂到不了那么高），但这里仍留了底 50 mm / 顶 405 mm
+  # —— 底线是防止末端和夹爪压到桌面，不是凭空保守；上限留 7 mm 余量。
+  x_min: -100.0
+  x_max: 100.0
+  y_min: -100.0
+  y_max: 100.0
+  z_min: 50.0
+  z_max: 405.0
 
 # ---------------------------------------------------------------------------
 # 安全闸门：任何会让机械臂动的指令（send_angles / send_coords）都要先过这道门。
