@@ -175,30 +175,37 @@ def cmd_record(cfg_vision):
         print("  已够 4 个点，可以跑：python tools/teach_point.py --fit")
 
 
-AUTO_XY = [(-60.0, 60.0), (60.0, 60.0), (-60.0, 160.0), (60.0, 160.0)]
+AUTO_OFFSETS = [(-55.0, 0.0), (0.0, 55.0), (55.0, 0.0), (0.0, -55.0)]
 
 
-def _append_point(pixel, xyz, orient, r, area):
+def _append_point(pixel, xyz, orient, r, area, angles=None):
     data = {"points": []}
     if POINTS.exists():
         data = json.loads(POINTS.read_text(encoding="utf-8"))
-    data.setdefault("points", []).append({
+    item = {
         "pixel": [round(float(pixel[0]), 2), round(float(pixel[1]), 2)],
         "arm_mm": [round(float(v), 2) for v in xyz],
         "orient_deg": [round(float(v), 2) for v in orient],
         "radius_px": round(float(r), 2),
         "area_px2": round(float(area), 1),
-    })
+    }
+    if angles is not None:
+        # 记录关节角：以后可以完全绕开笛卡尔/工具偏移，直接在关节空间插值
+        item["angles_deg"] = [round(float(v), 2) for v in angles]
+    data.setdefault("points", []).append(item)
     POINTS.write_text(json.dumps(data, ensure_ascii=False, indent=2),
                       encoding="utf-8")
     return len(data["points"])
 
 
 def cmd_auto(cfg_vision, speed=10):
-    """方法二：机械臂自己走到固定点，你把物体送到夹爪上。
+    """方法二（改）：围绕**当前位姿**做小偏移，每步先确认再动。
 
-    为什么这样更可靠：姿态和 z 由指令保持恒定，夹爪伸出的方向在结构上就一致了，
-    不依赖手摆的一致性。你只需要在每个点把物体贴到夹爪上。
+    第一版是绝对坐标 + 固定姿态，机械臂为了保持姿态去够远处的点，
+    手腕折回来撞到了 J3（固件不做自碰撞检测）。现在改成：
+      · 只在你当前位姿附近 ±55 mm 移动（不是去远处）
+      · 每一步**先问、再动**，你可以跳过任何一步
+      · 姿态保持当前值（不经手掰，所以一致性有保证）
     """
     from pymycobot import MyCobot280
     from hal.safety import WorkspaceNotConfigured, check_workspace
@@ -207,64 +214,78 @@ def cmd_auto(cfg_vision, speed=10):
     mc = MyCobot280(str(cfg["port"]), str(cfg["baud"]),
                     timeout=float(cfg.get("timeout", 0.5)))
     try:
-        if mc.is_power_on() != 1:
-            sys.exit("机械臂没有应答或未使能：开机 → 屏幕选 USB UART → 等 Atom ok。")
+        if mc.is_power_on() not in (0, 1):
+            sys.exit("机械臂没有应答：开机 → 屏幕选 USB UART → 等 Atom ok。")
         c = mc.get_coords()
         if not isinstance(c, (list, tuple)) or len(c) < 6:
             sys.exit(f"读不到位姿（{c!r}）。")
         x0, y0, z0 = float(c[0]), float(c[1]), float(c[2])
         orient = [float(c[3]), float(c[4]), float(c[5])]
 
+        ws = cfg.get("workspace", {}) or {}
+        def clamp(v, lo, hi):
+            return max(lo, min(hi, v))
+
+        targets = []
+        for dx, dy in AUTO_OFFSETS:
+            tx = clamp(x0 + dx, ws.get("x_min", -100.0), ws.get("x_max", 100.0))
+            ty = clamp(y0 + dy, ws.get("y_min", -100.0), ws.get("y_max", 220.0))
+            targets.append((tx, ty))
+
         print("=" * 66)
-        print("方法二：机械臂定位，你把物体送过去")
+        print("方法二：围绕当前位姿来回移动，你把物体送过去")
         print("=" * 66)
         print(f"  当前法兰: ({x0:+.1f}, {y0:+.1f}, {z0:+.1f}) mm"
               f"  姿态 {np.round(orient, 1).tolist()}°")
-        print(f"  计划：保持 z={z0:.0f} 和姿态不变，依次走到这 4 个 x/y 点：")
-        for x, y in AUTO_XY:
-            print(f"    ({x:+.0f}, {y:+.0f})")
+        print(f"  只在当前位置附近 ±55 mm 走 4 个点（z 和姿态都不变）：")
+        for i, (tx, ty) in enumerate(targets):
+            print(f"    点{i + 1}: ({tx:+.0f}, {ty:+.0f})")
 
-        pts = {f"点{i + 1}": (x, y, z0) for i, (x, y) in enumerate(AUTO_XY)}
+        pts = {f"点{i + 1}": (tx, ty, z0) for i, (tx, ty) in enumerate(targets)}
         try:
             lo, hi = check_workspace(cfg, pts)
-        except WorkspaceNotConfigured as e:
-            sys.exit(f"\n✗ {e}")
-        except ValueError as e:
+        except (WorkspaceNotConfigured, ValueError) as e:
             sys.exit(f"\n✗ {e}")
         print(f"  安全盒: {np.round(lo, 1).tolist()} ~ {np.round(hi, 1).tolist()} ✓")
+        print()
+        print("  ⚠ 开始前请确认：当前姿态下夹爪没有贴着机身（J3/腕部不相碰）。")
+        print("    如果现在这个姿态本身就很挤，先松开（自由模式）把它摆开一点再跑。")
 
-        print("\n  ⚠ 机械臂会在这 4 个点之间移动（低速）。请确认周围净空。")
-        if _ask("  确认开始？输入 MOVE ：") != "MOVE":
-            return 0
-
-        for i, (x, y) in enumerate(AUTO_XY):
-            print(f"\n  ── 第 {i + 1}/4 点 ({x:+.0f}, {y:+.0f}) ──")
-            target = [x, y, z0, orient[0], orient[1], orient[2]]
-            mc.send_coords(target, speed, 1)          # 阻塞，走完才返回
+        for i, (tx, ty) in enumerate(targets):
+            print(f"\n  ── 第 {i + 1}/4 点 目标 ({tx:+.0f}, {ty:+.0f}) ──")
+            ans = _ask("  移到这个点吗？（回车=移动 / 输入 n 跳过 / q 退出）")
+            if ans.lower() == "q":
+                print("  已退出。")
+                break
+            if ans.lower() == "n":
+                print("  跳过这一点。")
+                continue
+            mc.send_coords([tx, ty, z0, orient[0], orient[1], orient[2]], speed, 1)
             time.sleep(0.4)
             now = mc.get_coords()
-            print(f"  已到位，法兰在 ({now[0]:+.1f}, {now[1]:+.1f}, {now[2]:+.1f}) mm")
-            _ask("  把物体贴到夹爪上（保持不动），然后按回车记录……")
+            print(f"  已到位: 法兰 ({now[0]:+.1f}, {now[1]:+.1f}, {now[2]:+.1f}) mm")
+            _ask("  把物体贴到夹爪上（保持不动），按回车记录……")
 
             png = ROOT / "tests" / f"teach_auto_{i + 1}.png"
             got = detect_object(cfg_vision, save_png=png)
             if got is None:
                 print("  ✗ 没检测到橙黄色物体，跳过这一点。")
-                print(f"    看看 {png} 为什么没认出来（被挡了？不在画面里？）")
+                print(f"    看看 {png} 为什么没认出来。")
                 continue
-            u, v, r, area, nblobs = got
+            u, v, r, area, _ = got
             c2 = mc.get_coords()
+            ang = mc.get_angles()
             xyz = [float(c2[0]), float(c2[1]), float(c2[2])]
             orient2 = [float(c2[3]), float(c2[4]), float(c2[5])]
-            n = _append_point((u, v), xyz, orient2, r, area)
-            print(f"  物体像素 ({u:.0f}, {v:.0f}) 半径 {r:.0f}px 面积 {area:.0f}"
-                  f" → 法兰 ({xyz[0]:+.1f}, {xyz[1]:+.1f}, {xyz[2]:+.1f})"
-                  f"   [已记录第 {n} 点]")
+            n = _append_point((u, v), xyz, orient2, r, area,
+                              ang if isinstance(ang, list) and len(ang) == 6 else None)
+            print(f"  物体像素 ({u:.0f}, {v:.0f}) → 法兰 "
+                  f"({xyz[0]:+.1f}, {xyz[1]:+.1f}, {xyz[2]:+.1f})  [第 {n} 点]")
 
         print("\n  回到起始位置……")
         mc.send_coords([x0, y0, z0, orient[0], orient[1], orient[2]], speed, 1)
         time.sleep(0.4)
-        print("  完成。现在跑：python tools/teach_point.py --fit")
+        print("  完成。检查记录的姿态一致性：python tools/teach_point.py --show")
         return 0
     finally:
         mc.close()
