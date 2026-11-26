@@ -124,6 +124,8 @@ def main():
                     help="只把末端停到击球点，方便摆球（不会挥击）")
     ap.add_argument("--dry-run", action="store_true",
                     help="空挥：不用摆球，直接挥一次并记录轨迹/算精度")
+    ap.add_argument("--yes", action="store_true",
+                    help="跳过人工确认（只有调用者明确获得授权时才能用）")
     ap.add_argument("--pre-dy", type=float, default=70.0,
                     help="预挥位置相对击球点的 y 偏移 mm（默认 +70）")
     ap.add_argument("--post-dy", type=float, default=-50.0,
@@ -190,34 +192,48 @@ PLACE_HELP = """
 """
 
 
-def record_path(mc, duration=6.0, period=0.010, max_fail=6):
-    """记录挥击过程中末端实际走过的轨迹。
+def record_path_threaded(mc, run_fn, duration=8.0, period=0.010, max_fail=40):
+    """后台线程持续采样，主线程执行运动指令。
 
-    采样率限制在 ~100 Hz（period = 10 ms）：115200 波特率下单次 get_coords
-    往返约 3~5 ms，如果不加间隔地狂发查询，运动过程中会丢应答（返回 -1），
-    整段轨迹就断了——第一版正是这么失败的（图里只剩三个目标点、没有轨迹）。
-    所以这里：限速 + 容忍偶发失败（连续失败超过 max_fail 次才放弃）。
+    为什么需要线程：实测 `send_coords` 是**阻塞**的（它会等到动作走完才返回，
+    一次 120 mm 的挥击要 ~1.5 s）。如果等它返回再开始采样，挥击已经结束，
+    录到的只是静止段（第一版就只录到 16.8 mm，而实际走了 120 mm）。
+    pymycobot 默认 thread_lock=True，所以另一线程读 get_coords 是安全的。
     """
+    import threading
+
+    stop = threading.Event()
+    data = {"ts": [], "ps": [], "fails": 0, "dropped": False}
     t0 = time.perf_counter()
-    ts, ps = [], []
-    fails = 0
-    while time.perf_counter() - t0 < duration:
-        c = read_coords(mc)
-        if c is None:
-            fails += 1
-            if fails > max_fail:
-                break
+
+    def worker():
+        while not stop.is_set() and (time.perf_counter() - t0) < duration:
+            c = read_coords(mc)
+            if c is None:
+                data["fails"] += 1
+                if data["fails"] > max_fail:
+                    data["dropped"] = True
+                    break
+                time.sleep(period)
+                continue
+            data["fails"] = 0
+            data["ts"].append(time.perf_counter() - t0)
+            data["ps"].append(np.asarray(c[:3], float).copy())
             time.sleep(period)
-            continue
-        fails = 0
-        ts.append(time.perf_counter() - t0)
-        ps.append(np.asarray(c[:3], float).copy())
-        if len(ps) >= 10 and ts[-1] - ts[-10] > 0.4:
-            recent = np.asarray(ps[-10:])
-            if float(np.ptp(recent, axis=0).max()) < 0.5:      # 已停稳
-                break
-        time.sleep(period)
-    return np.asarray(ts), np.asarray(ps)
+
+    th = threading.Thread(target=worker, daemon=True)
+    th.start()
+    time.sleep(0.05)                 # 让采样先跑起来
+    t_move = time.perf_counter()
+    try:
+        run_fn()
+    finally:
+        move_time = time.perf_counter() - t_move
+        time.sleep(0.35)             # 多录一点结束后的稳定段
+        stop.set()
+        th.join(timeout=3.0)
+    return (np.asarray(data["ts"]), np.asarray(data["ps"]),
+            move_time, data["dropped"])
 
 
 def analyze_path(ts, ps, point):
@@ -232,15 +248,24 @@ def analyze_path(ts, ps, point):
     out["dt_min_ms"] = float(np.min(dt) * 1000)
     out["speed_max"] = float(np.max(seg / np.maximum(dt, 1e-6)))        # mm/s
     out["path_len"] = float(np.sum(seg))
-    d_point = np.linalg.norm(ps - np.asarray(point, float), axis=1)
+    target = np.asarray(point, float)
+    d_point = np.linalg.norm(ps - target, axis=1)
     i = int(np.argmin(d_point))
     out["min_dist"] = float(d_point[i])
     out["min_dist_t"] = float(ts[i])
+    out["closest_xyz"] = ps[i].copy()
+    out["closest_target"] = target.copy()
+    out["closest_err_xyz"] = (ps[i] - target).copy()
     # 经过目标点附近时的速度
     j = np.argsort(d_point)[:3]
     out["speed_near"] = float(np.mean(seg[np.clip(j, 0, len(seg) - 1)]
                                        / np.maximum(dt[np.clip(j, 0, len(dt) - 1)], 1e-6)))
-    out["end_err"] = float(np.linalg.norm(ps[-1] - np.asarray(point, float)))
+    out["end_err"] = float(np.linalg.norm(ps[-1] - target))
+    # 采样是否足够判断路径：运动时固件常常不回 get_coords（每次等到超时），
+    # 于是相邻采样点之间可能隔了几十毫米，这时候"离参考点最近多少"只是采样伪影，
+    # 不能据此说"路径偏了"。
+    out["max_gap"] = float(np.max(seg)) if len(seg) else 0.0
+    out["undersampled"] = bool(out["max_gap"] > 20.0)
     return out
 
 
@@ -350,6 +375,19 @@ def run(mc, cfg, point, args, plan):
         return 1
     orient = start6[3:]        # 朝向沿用当前姿态
 
+    # 起点也必须在安全盒内：send_coords 走直线，起点在盒外的话中途会扫过盒外。
+    # （盒子是凸的，所以两端都在盒内 ⇒ 整条线段都在盒内。）
+    from hal.safety import check_workspace
+    try:
+        check_workspace(cfg, {"当前末端": np.asarray(start6[:3], float)})
+        print("  当前位置在安全盒内 ✓（线性移动的整条路径也就在盒内）")
+    except ValueError as e:
+        print()
+        print(f"  ✗ 当前末端不在安全盒内，直线移动可能扫过盒外区域：")
+        print(f"     {e}")
+        print("  请断电后用手把它挪进安全盒，再重试。这次不会移动。")
+        return 3
+
     print(f"\n  参考点（末端会停到这里）: {np.round(point, 1).tolist()} mm")
     print(f"    距肩关节 {d_shoulder['击球点']:.0f} mm"
           f"（预挥 {d_shoulder['预挥点']:.0f}，终点 {d_shoulder['挥击终点']:.0f}；"
@@ -367,7 +405,9 @@ def run(mc, cfg, point, args, plan):
     print("  ⚠ 接下来机械臂会移动。请确认：")
     print("     · 周围净空、目标路径上没有墙/桌子/人")
     print("     · 手在电源开关旁")
-    if _ask("  确认移动？输入 MOVE ：") != "MOVE":
+    if args.yes:
+        print("  —— 已用 --yes 跳过人工确认（调用者声明已获授权）")
+    elif _ask("  确认移动？输入 MOVE ：") != "MOVE":
         print("  已取消，未移动。")
         return 0
 
@@ -405,15 +445,12 @@ def run(mc, cfg, point, args, plan):
     print(f"     挥击速度 {args.swing_speed}（越大越快）")
     countdown(3, "挥击")
 
-    # ---------------- ⑤ 挥击（同时记录轨迹） ----------------
+    # ---------------- ⑤ 挥击（同时后台记录轨迹） ----------------
     print("  ⑤ 挥击！（同时记录实际轨迹）")
-    t0 = time.perf_counter()
-    try:
+    def _swing():
         mc.send_coords(with_orientation(post, orient), args.swing_speed, 1)
-    except Exception as e:                      # noqa: BLE001
-        print(f"  ⚠ 挥击指令被拒绝：{type(e).__name__}: {e}")
-    ts, ps = record_path(mc, duration=6.0)
-    dt = time.perf_counter() - t0
+
+    ts, ps, swing_time, dropped = record_path_threaded(mc, _swing)
     after = show(mc, "挥击后末端")
     stats = analyze_path(ts, ps, point)
 
@@ -435,23 +472,38 @@ def run(mc, cfg, point, args, plan):
         print(f"  轨迹采样 {stats['samples']} 点，平均间隔 "
               f"{stats['dt_mean_ms']:.1f} ms（最快 {stats['dt_min_ms']:.1f} ms）"
               f" → 相当于视觉最多 {1000 / max(stats['dt_mean_ms'], 1e-6):.0f} Hz")
-        print(f"  挥击耗时 {dt:.2f} s，轨迹长 {stats['path_len']:.1f} mm，"
+        print(f"  挥击耗时 {swing_time:.2f} s，轨迹长 {stats['path_len']:.1f} mm，"
               f"末端峰值速度 {stats['speed_max'] / 1000:.3f} m/s")
         print()
-        print(f"  ★ 离目标点最近 {stats['min_dist']:.1f} mm"
-              f"（在挥击后 {stats['min_dist_t'] * 1000:.0f} ms）")
-        print(f"    经过目标点附近时速度 {stats['speed_near'] / 1000:.3f} m/s")
-        print(f"    停在挥击终点，误差 {stats['end_err']:.1f} mm")
+        print(f"  ★ 轨迹离参考点最近 {stats['min_dist']:.1f} mm")
+        err = stats.get("closest_err_xyz")
+        if err is not None:
+            print(f"    最近时末端在 {np.round(stats['closest_xyz'], 1).tolist()}，"
+                  f"参考点 {np.round(stats['closest_target'], 1).tolist()}")
+            print(f"    偏差分轴：dx={err[0]:+.1f}  dy={err[1]:+.1f}  dz={err[2]:+.1f} mm")
+        print(f"    经过参考点附近时速度 {stats['speed_near'] / 1000:.3f} m/s"
+              f"（球在空中时这个速度决定被打出多远）")
+        print(f"    结束时离开参考点 {stats['end_err']:.1f} mm"
+              f"（应约等于 pre/post 偏移量）")
         print()
-        if stats["min_dist"] <= 10.0:
-            print("  结论：轨迹确实穿过了目标点（≤10 mm）——"
+        if stats.get("undersampled"):
+            print(f"  ⚠ 采样不足（相邻采样点最大间隔 {stats['max_gap']:.0f} mm）：")
+            print(f"    运动过程中固件不回 get_coords，所以中间段没采到。")
+            print(f"    这时「离参考点最近 {stats['min_dist']:.0f} mm」是采样伪影，"
+                  f"不能据此判断路径偏了；")
+            print(f"    只有「终点到位误差」是可信的。")
+        elif stats["min_dist"] <= 10.0:
+            print("  结论：轨迹确实穿过了参考点（≤10 mm）——"
                   "如果那儿有个球，会被板子扫到。")
         else:
-            print(f"  结论：轨迹离目标点 {stats['min_dist']:.1f} mm，没穿过去。"
+            print(f"  结论：轨迹离参考点 {stats['min_dist']:.1f} mm，没穿过去。"
                   f"挥击路径偏了，需要调 --pre-dy / --post-dy。")
     else:
-        print(f"  挥击耗时 {dt:.2f} s，但轨迹采样失败（只拿到 {len(ts)} 点）。")
-        print("  通常是运动时串口丢应答；可重跑一次，或降低 --swing-speed。")
+        print(f"  挥击耗时 {swing_time:.2f} s，但轨迹采样失败（只拿到 {len(ts)} 点）。")
+        if dropped:
+            print("  原因：运动期间串口连续丢应答。可降低 --swing-speed 重试。")
+        else:
+            print("  可重跑一次；若持续失败，检查串口线/供电。")
     if after is not None:
         d = float(np.linalg.norm(after[:3] - post[:3]))
         print(f"\n  终点到位误差 {d:.1f} mm")
@@ -459,6 +511,14 @@ def run(mc, cfg, point, args, plan):
     png = ROOT / "tests" / "swing_path.png"
     if save_plot(ts, ps, pre, point, post, png):
         print(f"  轨迹图已保存 {png}")
+    if len(ts):
+        csv_path = ROOT / "tests" / "swing_path.csv"
+        try:
+            np.savetxt(csv_path, np.column_stack([ts, ps]),
+                       delimiter=",", header="t_s,x_mm,y_mm,z_mm", comments="")
+            print(f"  轨迹原始数据已保存 {csv_path}")
+        except Exception:                       # noqa: BLE001
+            pass
 
     print()
     print("  如果真摆了球却没被打到：")
