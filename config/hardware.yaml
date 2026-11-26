@@ -7,9 +7,9 @@ port: COM3
 baud: 115200
 timeout: 0.5
 
-model: mycobot_280      # 由命令集指纹判定：0x09/0x19（320 专属）无应答
-ctrl_hz: 50             # 真机控制频率 → dt = 1/50 = 20 ms
-gripper_id: 8           # is_torque_gripper 读到的夹爪 id
+model: mycobot_280 # 由命令集指纹判定：0x09/0x19（320 专属）无应答
+ctrl_hz: 50 # 真机控制频率 → dt = 1/50 = 20 ms
+gripper_id: 8 # is_torque_gripper 读到的夹爪 id
 
 # ---------------------------------------------------------------------------
 # 环境安全包络（工作空间安全盒）——**必须你亲手标定，故意不给默认值**
