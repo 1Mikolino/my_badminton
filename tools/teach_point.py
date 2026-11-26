@@ -103,6 +103,13 @@ def detect_object(cfg_vision, save_png=None):
 
 
 def read_arm():
+    """读末端位姿（法兰参考点）。返回 (xyz_mm, 姿态_deg)。
+
+    ⚠ get_coords() 是**法兰参考点**，不含末端夹爪：固件不知道挂了什么。
+    触碰标定记的正是这个法兰位置，所以夹爪长度天然被吸收进去；
+    但前提是每次标定/挥击时**姿态一致**——夹爪沿工具轴伸出，
+    姿态变了偏移方向就变了。所以这里把姿态也记下来做一致性检查。
+    """
     from pymycobot import MyCobot280
     cfg = load_yaml(ROOT / "config" / "hardware.yaml")
     mc = MyCobot280(str(cfg["port"]), str(cfg["baud"]),
@@ -111,9 +118,9 @@ def read_arm():
         if mc.is_power_on() != 1:
             sys.exit("机械臂没有应答或未使能：开机 → 屏幕选 USB UART → 等 Atom ok。")
         c = mc.get_coords()
-        if not isinstance(c, (list, tuple)) or len(c) < 3:
-            sys.exit(f"读不到末端坐标（{c!r}），检查屏幕模式。")
-        return np.asarray(c[:3], float)
+        if not isinstance(c, (list, tuple)) or len(c) < 6:
+            sys.exit(f"读不到末端位姿（{c!r}），检查屏幕模式。")
+        return np.asarray(c[:3], float), np.asarray(c[3:6], float)
     finally:
         mc.close()
 
@@ -126,8 +133,11 @@ def cmd_record(cfg_vision):
     print("=" * 66)
     print("  前提：机械臂通电（USB UART / Atom ok），并且**末端已经碰到物体**。")
 
-    xyz = read_arm()
-    print(f"\n  ① 末端坐标: {np.round(xyz, 1).tolist()} mm")
+    xyz, orient = read_arm()
+    print(f"\n  ① 法兰参考点: {np.round(xyz, 1).tolist()} mm")
+    print(f"     末端姿态  : {np.round(orient, 1).tolist()}°")
+    print("     （注意：固件报的是**法兰**位置，不含夹爪；触碰标定会自动吸收夹爪长度，"
+          "但要求各点姿态一致）")
     lo, hi = np.array([-100, -100, 50.0]), np.array([100, 100, 405.0])
     if np.any(xyz[:2] < lo[:2]) or np.any(xyz[:2] > hi[:2]):
         print("  ⚠ 这个点在你设定的 ±100 mm 工作区之外——"
@@ -150,6 +160,7 @@ def cmd_record(cfg_vision):
     data.setdefault("points", []).append({
         "pixel": [round(u, 2), round(v, 2)],
         "arm_mm": [round(float(vv), 2) for vv in xyz],
+        "orient_deg": [round(float(vv), 2) for vv in orient],
         "radius_px": round(r, 2),
         "area_px2": round(area, 1),
     })
@@ -171,7 +182,24 @@ def cmd_show(fit_only=False):
     pts = data.get("points", [])
     print(f"共 {len(pts)} 个点：")
     for i, p in enumerate(pts):
-        print(f"  #{i}: 像素 {p['pixel']}  →  手臂 {p['arm_mm']} mm")
+        o = p.get("orient_deg")
+        tail = f"  姿态 {np.round(o, 1).tolist()}°" if o else ""
+        print(f"  #{i}: 像素 {p['pixel']}  →  法兰 {p['arm_mm']} mm{tail}")
+
+    # 姿态一致性检查：夹爪沿工具轴伸出，姿态变了偏移方向就变了
+    orients = [np.asarray(p["orient_deg"], float) for p in pts
+               if p.get("orient_deg")]
+    if len(orients) >= 2:
+        O = np.array(orients)
+        spread = float(np.max(np.ptp(O, axis=0)))
+        print(f"\n姿态一致性：各点姿态最大差异 {spread:.1f}°")
+        if spread > 10.0:
+            print("  ⚠ 姿态差异偏大。夹爪是从法兰沿工具轴伸出去的，姿态一变，")
+            print("    那段偏移的方向就变了，标定误差会被掺进来。")
+            print("    建议各点尽量保持同样的末端姿态再重标。")
+        else:
+            print("  ✓ 姿态基本一致，夹爪偏移方向一致，标定可信。")
+
     if len(pts) < 3:
         return
     A, res = _fit(pts, fit_only)
