@@ -1,0 +1,257 @@
+# -*- coding: utf-8 -*-
+"""像素 → 机械臂坐标 的标定（"触碰标定"）。
+
+思路：物体放在桌面上（一个平面），把机械臂末端**碰到物体**，此刻
+  · 相机给出物体的像素坐标 (u, v)
+  · 机械臂给出末端的底座坐标 (x, y, z)
+这两个就是一对对应点。收 4 对，就能拟合出 pixel → (x, y) 的仿射变换。
+以后物体放在平面上的任意位置，都能从像素算出机械臂该去的坐标。
+
+为什么用仿射而不是完整单应：工作区只有 20×20 cm，仿射在这个尺度上够用，
+而且 4 个点拟合 6 个未知数还有 2 个自由度做残差检查。
+
+用法（分两步，中间你自己动手）：
+
+    1) 每个位置跑一次，记录一对：
+         python tools/teach_point.py --record
+       （需要：机械臂通电且屏幕选了 USB UART；末端已经碰到物体）
+
+    2) 收满 4 对之后拟合并写入配置：
+         python tools/teach_point.py --fit
+         python tools/teach_point.py --show      # 只看不写
+
+记录文件：config/vision_points.json
+"""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src" / "simulation"))
+sys.path.insert(0, str(ROOT / "src"))
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+from config import load_yaml
+
+POINTS = ROOT / "config" / "vision_points.json"
+
+
+def _ask(prompt):
+    try:
+        return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        sys.exit("非交互环境或已中断：没有记录任何东西。")
+
+
+def detect_object(cfg_vision, save_png=None):
+    """抓一帧并找最大的橙黄色斑块。返回 (u, v, r, area) 或 None。"""
+    import cv2
+
+    lo = np.array(cfg_vision.get("hsv_low", [8, 90, 80]), dtype=np.uint8)
+    hi = np.array(cfg_vision.get("hsv_high", [40, 255, 255]), dtype=np.uint8)
+    min_area = float(cfg_vision.get("min_area_px", 600))
+    index = int(cfg_vision.get("index", 1))
+
+    cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+    if not cap.isOpened():
+        cap.release()
+        cap = cv2.VideoCapture(index, cv2.CAP_MSMF)
+    if not cap.isOpened():
+        sys.exit(f"打不开摄像头索引 {index}")
+    for _ in range(40):                     # 自动曝光预热
+        cap.read()
+        time.sleep(0.02)
+    ok, frame = cap.read()
+    cap.release()
+    if not ok:
+        return None
+
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, lo, hi)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    blobs = []
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if area < min_area:
+            continue
+        (x, y), r = cv2.minEnclosingCircle(c)
+        blobs.append((float(x), float(y), float(r), float(area)))
+    if not blobs:
+        return None
+    blobs.sort(key=lambda b: -b[3])
+    if save_png is not None:
+        cv2.putText(frame, f"({blobs[0][0]:.0f},{blobs[0][1]:.0f})",
+                    (int(blobs[0][0]) + 8, int(blobs[0][1]) - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+        cv2.circle(frame, (int(blobs[0][0]), int(blobs[0][1])),
+                   int(blobs[0][2]), (0, 0, 255), 2)
+        cv2.imwrite(str(save_png), frame)
+    return blobs[0] + (len(blobs),)
+
+
+def read_arm():
+    from pymycobot import MyCobot280
+    cfg = load_yaml(ROOT / "config" / "hardware.yaml")
+    mc = MyCobot280(str(cfg["port"]), str(cfg["baud"]),
+                    timeout=float(cfg.get("timeout", 0.5)))
+    try:
+        if mc.is_power_on() != 1:
+            sys.exit("机械臂没有应答或未使能：开机 → 屏幕选 USB UART → 等 Atom ok。")
+        c = mc.get_coords()
+        if not isinstance(c, (list, tuple)) or len(c) < 3:
+            sys.exit(f"读不到末端坐标（{c!r}），检查屏幕模式。")
+        return np.asarray(c[:3], float)
+    finally:
+        mc.close()
+
+
+def cmd_record(cfg_vision):
+    import cv2
+
+    print("=" * 66)
+    print("记录一组标定点")
+    print("=" * 66)
+    print("  前提：机械臂通电（USB UART / Atom ok），并且**末端已经碰到物体**。")
+
+    xyz = read_arm()
+    print(f"\n  ① 末端坐标: {np.round(xyz, 1).tolist()} mm")
+    lo, hi = np.array([-100, -100, 50.0]), np.array([100, 100, 405.0])
+    if np.any(xyz[:2] < lo[:2]) or np.any(xyz[:2] > hi[:2]):
+        print("  ⚠ 这个点在你设定的 ±100 mm 工作区之外——"
+              "记录下来也没法用它挥击（安全盒会拒绝）。")
+        print("    建议把物体放到工作区内再标。")
+
+    png = ROOT / "tests" / "teach_shot.png"
+    got = detect_object(cfg_vision, save_png=png)
+    if got is None:
+        sys.exit("  ✗ 没检测到橙黄色物体。检查：物体在画面里吗、颜色够艳吗、"
+                 "config/hardware.yaml 的 vision 阈值合适吗")
+    u, v, r, area, nblobs = got
+    print(f"  ② 物体像素: ({u:.1f}, {v:.1f})  半径 {r:.1f}px  面积 {area:.0f}px²"
+          f"  （共 {nblobs} 个候选，取最大）")
+    print(f"     标注图: {png}")
+
+    data = {"points": []}
+    if POINTS.exists():
+        data = json.loads(POINTS.read_text(encoding="utf-8"))
+    data.setdefault("points", []).append({
+        "pixel": [round(u, 2), round(v, 2)],
+        "arm_mm": [round(float(vv), 2) for vv in xyz],
+        "radius_px": round(r, 2),
+        "area_px2": round(area, 1),
+    })
+    POINTS.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                      encoding="utf-8")
+    print(f"\n  ✓ 已记录第 {len(data['points'])} 个点 → {POINTS.name}")
+    if len(data["points"]) < 4:
+        print(f"  还需要 {4 - len(data['points'])} 个点（至少 4 个才能拟合）。")
+        print("  做法：把物体挪到另一个位置（尽量分散，别都挤在一起），"
+              "再把末端碰上去，重跑 --record")
+    else:
+        print("  已够 4 个点，可以跑：python tools/teach_point.py --fit")
+
+
+def cmd_show(fit_only=False):
+    if not POINTS.exists():
+        sys.exit("还没有记录任何点。先跑 --record。")
+    data = json.loads(POINTS.read_text(encoding="utf-8"))
+    pts = data.get("points", [])
+    print(f"共 {len(pts)} 个点：")
+    for i, p in enumerate(pts):
+        print(f"  #{i}: 像素 {p['pixel']}  →  手臂 {p['arm_mm']} mm")
+    if len(pts) < 3:
+        return
+    A, res = _fit(pts, fit_only)
+    print(f"\n仿射变换（像素 → 手臂 x,y；单位 mm）：")
+    print(f"  x = {A[0][0]:+.4f}·u {A[0][1]:+.4f}·v {A[0][2]:+.1f}")
+    print(f"  y = {A[1][0]:+.4f}·u {A[1][1]:+.4f}·v {A[1][2]:+.1f}")
+    print(f"  平面高度 z = {np.mean([p['arm_mm'][2] for p in pts]):.1f} mm")
+    print(f"  残差（拟合后各点误差）: {np.round(res, 2).tolist()} mm")
+    if len(pts) >= 4:
+        print(f"  最大残差 {np.max(res):.1f} mm")
+        if np.max(res) > 15:
+            print("  ⚠ 残差偏大：可能是某个点的手工定位不准，或物体放在了不同高度的面上。")
+    return A
+
+
+def _fit(pts, fit_only):
+    P = np.array([p["pixel"] for p in pts], float)
+    W = np.array([p["arm_mm"][:2] for p in pts], float)
+    M = np.column_stack([P, np.ones(len(P))])          # (N,3)
+    A, *_ = np.linalg.lstsq(M, W, rcond=None)          # (3,2)
+    A = A.T                                            # (2,3)
+    pred = M @ A.T
+    res = np.linalg.norm(pred - W, axis=1)
+    return A, res
+
+
+def cmd_fit():
+    A = cmd_show(fit_only=True)
+    if A is None:
+        sys.exit("点数不够（至少 3 个，建议 4 个）。")
+    data = json.loads(POINTS.read_text(encoding="utf-8"))
+    pts = data["points"]
+    z = float(np.mean([p["arm_mm"][2] for p in pts]))
+    out = {
+        "affine": [[round(float(v), 6) for v in A[0]],
+                   [round(float(v), 6) for v in A[1]]],
+        "plane_z_mm": round(z, 2),
+        "n_points": len(pts),
+        "max_residual_mm": round(float(np.max(np.linalg.norm(
+            np.column_stack([np.array([p["pixel"] for p in pts]),
+                             np.ones(len(pts))]) @ A.T
+            - np.array([p["arm_mm"][:2] for p in pts]), axis=1))), 2),
+    }
+    p = ROOT / "config" / "vision_calib.json"
+    p.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"\n  ✓ 已写入 {p}")
+    print(f"  以后相机看到物体像素 (u,v)，就换算成：")
+    print(f"    x = {out['affine'][0][0]:+.4f}·u {out['affine'][0][1]:+.4f}·v "
+          f"{out['affine'][0][2]:+.1f}")
+    print(f"    y = {out['affine'][1][0]:+.4f}·u {out['affine'][1][1]:+.4f}·v "
+          f"{out['affine'][1][2]:+.1f}    z = {out['plane_z_mm']:.1f}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="像素 → 机械臂坐标 标定")
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--record", action="store_true", help="记录一组（末端已碰到物体）")
+    g.add_argument("--show", action="store_true", help="显示已记录的点并试拟合")
+    g.add_argument("--fit", action="store_true", help="拟合并写入 vision_calib.json")
+    g.add_argument("--reset", action="store_true", help="清空已记录的点")
+    args = ap.parse_args()
+
+    cfg = load_yaml(ROOT / "config" / "hardware.yaml")
+    cfg_vision = dict(cfg.get("camera", {}))
+    cfg_vision.update(cfg.get("vision", {}) or {})
+    cfg_vision.setdefault("index", 1)
+
+    if args.record:
+        return cmd_record(cfg_vision)
+    if args.show:
+        cmd_show()
+        return 0
+    if args.fit:
+        cmd_fit()
+        return 0
+    if POINTS.exists():
+        POINTS.unlink()
+    print("已清空标定点。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
