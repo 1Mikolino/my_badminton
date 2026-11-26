@@ -226,22 +226,69 @@ def _fit(pts, fit_only):
     return A, res
 
 
-def cmd_fit():
-    A = cmd_show(fit_only=True)
-    if A is None:
-        sys.exit("点数不够（至少 3 个，建议 4 个）。")
+def cmd_fit(force=False):
+    """拟合并写入。质量不达标就**拒绝写入**（除非 --force）。"""
+    if not POINTS.exists():
+        sys.exit("还没有记录任何点。先跑 --record。")
     data = json.loads(POINTS.read_text(encoding="utf-8"))
-    pts = data["points"]
+    pts = data.get("points", [])
+    if len(pts) < 4:
+        sys.exit(f"只有 {len(pts)} 个点，至少要 4 个才能拟合（仿射有 6 个未知数，"
+                 f"4 点才有 2 个自由度做残差检查）。先跑 --record 继续记录。")
+
+    A, res = _fit(pts, True)
+    max_res = float(np.max(res))
+    orients = np.array([p["orient_deg"] for p in pts], float)
+    spread = float(np.max(np.ptp(orients, axis=0)))
+    radii = np.array([p.get("radius_px", 0.0) for p in pts], float)
+    r_ratio = float(radii.max() / max(radii.min(), 1e-6)) if radii.min() > 0 else 0.0
+    ys = [p["arm_mm"] for p in pts]
+    outside = [p for p in ys
+               if not (-100 <= p[0] <= 100 and -100 <= p[1] <= 100)]
+
+    print(f"\n拟合并检查 {len(pts)} 个点：")
+    print(f"  最大残差        : {max_res:.2f} mm      （合格线 20 mm）")
+    print(f"  姿态最大差异    : {spread:.1f}°         （参考线 10°）")
+    print(f"  斑块半径差异    : {r_ratio:.2f}×        （参考线 2.0×）")
+    print(f"  工作区外的点    : {len(outside)} / {len(pts)}（±100 mm 之外）")
+    print(f"  各点残差        : {np.round(res, 1).tolist()}")
+
+    problems = []
+    if max_res > 20.0:
+        problems.append(
+            f"残差 {max_res:.1f} mm 太大。最常见原因：各点**手腕姿态不同**——"
+            f"夹爪沿工具轴伸出，手腕一转偏移方向就变，四个点的偏移量对不上。")
+    if spread > 10.0:
+        problems.append(
+            f"姿态差异 {spread:.1f}°。重标时请**只动底座/大臂/小臂，别掰手腕**"
+            f"（J4/J5/J6 尽量保持不动），让每次伸出夹爪的方向一致。")
+    if r_ratio > 2.0:
+        problems.append(
+            f"检测到的斑块大小差 {r_ratio:.1f} 倍。可能某次物体被夹爪挡住、"
+            f"或和别的橙色东西连成一片。请确认每次都在画面里干净地看到整个物体。")
+    if outside:
+        problems.append(
+            f"有 {len(outside)} 个点在 ±100 mm 工作区外。这些点标出来的位置，"
+            f"挥击时会被安全盒拒绝；而且说明你实际的可用范围比配置的大，需要一起调整。")
+
+    if problems:
+        print("\n✗ 不达标，拒绝写入。")
+        for i, t in enumerate(problems, 1):
+            print(f"  {i}) {t}")
+        print("\n  重标：python tools/teach_point.py --reset 然后重新 --record")
+        if not force:
+            sys.exit(1)
+        print("\n  （--force 已指定，仍写入，但这份标定**不该用于实际挥击**）")
+
     z = float(np.mean([p["arm_mm"][2] for p in pts]))
     out = {
         "affine": [[round(float(v), 6) for v in A[0]],
                    [round(float(v), 6) for v in A[1]]],
         "plane_z_mm": round(z, 2),
         "n_points": len(pts),
-        "max_residual_mm": round(float(np.max(np.linalg.norm(
-            np.column_stack([np.array([p["pixel"] for p in pts]),
-                             np.ones(len(pts))]) @ A.T
-            - np.array([p["arm_mm"][:2] for p in pts]), axis=1))), 2),
+        "max_residual_mm": round(max_res, 2),
+        "orient_spread_deg": round(spread, 2),
+        "trusted": not problems,
     }
     p = ROOT / "config" / "vision_calib.json"
     p.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -251,6 +298,7 @@ def cmd_fit():
           f"{out['affine'][0][2]:+.1f}")
     print(f"    y = {out['affine'][1][0]:+.4f}·u {out['affine'][1][1]:+.4f}·v "
           f"{out['affine'][1][2]:+.1f}    z = {out['plane_z_mm']:.1f}")
+    print(f"  trusted = {out['trusted']}")
 
 
 def main():
@@ -260,6 +308,8 @@ def main():
     g.add_argument("--show", action="store_true", help="显示已记录的点并试拟合")
     g.add_argument("--fit", action="store_true", help="拟合并写入 vision_calib.json")
     g.add_argument("--reset", action="store_true", help="清空已记录的点")
+    ap.add_argument("--force", action="store_true",
+                    help="质量不达标也强行写入（写入的标定不应实际使用）")
     args = ap.parse_args()
 
     cfg = load_yaml(ROOT / "config" / "hardware.yaml")
@@ -273,7 +323,7 @@ def main():
         cmd_show()
         return 0
     if args.fit:
-        cmd_fit()
+        cmd_fit(force=args.force)
         return 0
     if POINTS.exists():
         POINTS.unlink()
