@@ -175,6 +175,101 @@ def cmd_record(cfg_vision):
         print("  已够 4 个点，可以跑：python tools/teach_point.py --fit")
 
 
+AUTO_XY = [(-60.0, 60.0), (60.0, 60.0), (-60.0, 160.0), (60.0, 160.0)]
+
+
+def _append_point(pixel, xyz, orient, r, area):
+    data = {"points": []}
+    if POINTS.exists():
+        data = json.loads(POINTS.read_text(encoding="utf-8"))
+    data.setdefault("points", []).append({
+        "pixel": [round(float(pixel[0]), 2), round(float(pixel[1]), 2)],
+        "arm_mm": [round(float(v), 2) for v in xyz],
+        "orient_deg": [round(float(v), 2) for v in orient],
+        "radius_px": round(float(r), 2),
+        "area_px2": round(float(area), 1),
+    })
+    POINTS.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                      encoding="utf-8")
+    return len(data["points"])
+
+
+def cmd_auto(cfg_vision, speed=10):
+    """方法二：机械臂自己走到固定点，你把物体送到夹爪上。
+
+    为什么这样更可靠：姿态和 z 由指令保持恒定，夹爪伸出的方向在结构上就一致了，
+    不依赖手摆的一致性。你只需要在每个点把物体贴到夹爪上。
+    """
+    from pymycobot import MyCobot280
+    from hal.safety import WorkspaceNotConfigured, check_workspace
+
+    cfg = load_yaml(ROOT / "config" / "hardware.yaml")
+    mc = MyCobot280(str(cfg["port"]), str(cfg["baud"]),
+                    timeout=float(cfg.get("timeout", 0.5)))
+    try:
+        if mc.is_power_on() != 1:
+            sys.exit("机械臂没有应答或未使能：开机 → 屏幕选 USB UART → 等 Atom ok。")
+        c = mc.get_coords()
+        if not isinstance(c, (list, tuple)) or len(c) < 6:
+            sys.exit(f"读不到位姿（{c!r}）。")
+        x0, y0, z0 = float(c[0]), float(c[1]), float(c[2])
+        orient = [float(c[3]), float(c[4]), float(c[5])]
+
+        print("=" * 66)
+        print("方法二：机械臂定位，你把物体送过去")
+        print("=" * 66)
+        print(f"  当前法兰: ({x0:+.1f}, {y0:+.1f}, {z0:+.1f}) mm"
+              f"  姿态 {np.round(orient, 1).tolist()}°")
+        print(f"  计划：保持 z={z0:.0f} 和姿态不变，依次走到这 4 个 x/y 点：")
+        for x, y in AUTO_XY:
+            print(f"    ({x:+.0f}, {y:+.0f})")
+
+        pts = {f"点{i + 1}": (x, y, z0) for i, (x, y) in enumerate(AUTO_XY)}
+        try:
+            lo, hi = check_workspace(cfg, pts)
+        except WorkspaceNotConfigured as e:
+            sys.exit(f"\n✗ {e}")
+        except ValueError as e:
+            sys.exit(f"\n✗ {e}")
+        print(f"  安全盒: {np.round(lo, 1).tolist()} ~ {np.round(hi, 1).tolist()} ✓")
+
+        print("\n  ⚠ 机械臂会在这 4 个点之间移动（低速）。请确认周围净空。")
+        if _ask("  确认开始？输入 MOVE ：") != "MOVE":
+            return 0
+
+        for i, (x, y) in enumerate(AUTO_XY):
+            print(f"\n  ── 第 {i + 1}/4 点 ({x:+.0f}, {y:+.0f}) ──")
+            target = [x, y, z0, orient[0], orient[1], orient[2]]
+            mc.send_coords(target, speed, 1)          # 阻塞，走完才返回
+            time.sleep(0.4)
+            now = mc.get_coords()
+            print(f"  已到位，法兰在 ({now[0]:+.1f}, {now[1]:+.1f}, {now[2]:+.1f}) mm")
+            _ask("  把物体贴到夹爪上（保持不动），然后按回车记录……")
+
+            png = ROOT / "tests" / f"teach_auto_{i + 1}.png"
+            got = detect_object(cfg_vision, save_png=png)
+            if got is None:
+                print("  ✗ 没检测到橙黄色物体，跳过这一点。")
+                print(f"    看看 {png} 为什么没认出来（被挡了？不在画面里？）")
+                continue
+            u, v, r, area, nblobs = got
+            c2 = mc.get_coords()
+            xyz = [float(c2[0]), float(c2[1]), float(c2[2])]
+            orient2 = [float(c2[3]), float(c2[4]), float(c2[5])]
+            n = _append_point((u, v), xyz, orient2, r, area)
+            print(f"  物体像素 ({u:.0f}, {v:.0f}) 半径 {r:.0f}px 面积 {area:.0f}"
+                  f" → 法兰 ({xyz[0]:+.1f}, {xyz[1]:+.1f}, {xyz[2]:+.1f})"
+                  f"   [已记录第 {n} 点]")
+
+        print("\n  回到起始位置……")
+        mc.send_coords([x0, y0, z0, orient[0], orient[1], orient[2]], speed, 1)
+        time.sleep(0.4)
+        print("  完成。现在跑：python tools/teach_point.py --fit")
+        return 0
+    finally:
+        mc.close()
+
+
 def cmd_show(fit_only=False):
     if not POINTS.exists():
         sys.exit("还没有记录任何点。先跑 --record。")
@@ -305,6 +400,8 @@ def main():
     ap = argparse.ArgumentParser(description="像素 → 机械臂坐标 标定")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--record", action="store_true", help="记录一组（末端已碰到物体）")
+    g.add_argument("--auto", action="store_true",
+                   help="方法二：机械臂自己走到 4 个固定点，你把物体送过去")
     g.add_argument("--show", action="store_true", help="显示已记录的点并试拟合")
     g.add_argument("--fit", action="store_true", help="拟合并写入 vision_calib.json")
     g.add_argument("--reset", action="store_true", help="清空已记录的点")
@@ -319,6 +416,8 @@ def main():
 
     if args.record:
         return cmd_record(cfg_vision)
+    if args.auto:
+        return cmd_auto(cfg_vision)
     if args.show:
         cmd_show()
         return 0
