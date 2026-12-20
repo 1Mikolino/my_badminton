@@ -7,6 +7,7 @@ import numpy as np
 from perception import PerceptionPipeline
 from physics import drag_coefficient
 from .control import Player, contact_point, launch
+from .diagnostics import Envelope
 from .scene import SIDES, SIGN, build, settings
 
 
@@ -49,6 +50,9 @@ class Duel:
         self.result = None
         self.ticks = self.frames = 0
         self.peak = np.zeros(12)
+        self.envelope = Envelope()
+        self.peak_torque = np.zeros(12)
+        self.stop_geom = None
         self.saturated = 0
         self.packets = deque()
         self.cameras = {}
@@ -89,6 +93,7 @@ class Duel:
             for side, cam in self.cameras.items():
                 self.players[side].observe(self.capture_times[0], cam.step(d.qpos[12:15]))
         if self.ticks % self.stride == 0:
+            self.envelope.sample(d, self.cfg)
             commands = [player.command(d.time) for player in self.players.values()]
             self.packets.append((self.ticks+self.delay, np.concatenate([u[1] for u in commands])))
         if self.packets and self.packets[0][0] == self.ticks:
@@ -97,6 +102,7 @@ class Duel:
         # Interpolate in the drive; gravity/Coriolis compensation is torque limited too.
         torque = self.kp*(self.q-d.qpos[:12]) + self.kv*(self.dq-d.qvel[:12]) + d.qfrc_bias[:12]
         d.ctrl[:] = np.clip(torque, -self.limits, self.limits)
+        np.maximum(self.peak_torque, np.abs(d.ctrl), out=self.peak_torque)
         self.saturated += int(np.any(torque != d.ctrl))
         self.q += self.dt*(self.dq + .5*self.dt*self.ddq)
         self.dq += self.dt*self.ddq
@@ -111,7 +117,8 @@ class Duel:
         # Body-local free-joint angular velocity -> world angular velocity.
         R = d.xmat[self.shuttle].reshape(3, 3)
         tail = R[:, 2]
-        wrench[3:] = np.cross(.035*tail, wrench[:3]) - .00015*(R @ d.qvel[15:18])
+        wrench[3:] = (np.cross(self.cfg["pressure_arm"]*tail, wrench[:3])
+                      - self.cfg["angular_damping"]*(R @ d.qvel[15:18]))
 
     def _finish(self, reason, winner=None):
         if winner:
@@ -119,6 +126,9 @@ class Duel:
         self.result = dict(round=self.round, server=self.server, feed=self.feed,
                            winner=winner, reason=reason, score=self.score.copy(),
                            hits=len(self.contacts), contacts=self.contacts, crossings=self.crossings,
+                           returns=sum(c["returned"] for c in self.contacts),
+                           end_geom=self.stop_geom, bounds_mm=self.envelope.report(),
+                           peak_torque_nm=self.peak_torque.tolist(), steps=self.ticks,
                            time=self.data.time, final_position=self.data.qpos[12:15].tolist(),
                            peak_deg_s=np.degrees(self.peak).tolist(), torque_clipped_steps=self.saturated)
         self.server = winner or opponent(self.server)
@@ -126,8 +136,9 @@ class Duel:
 
     def _contact(self, name):
         d = self.data
+        self.stop_geom = name
         if name == "floor":
-            x, y, _ = d.qpos[12:15]
+            x, y, _ = d.geom_xpos[self.cork]
             inside = abs(x) <= self.cfg["half_length"] and abs(y) <= self.cfg["half_width"]
             if not inside:
                 return self._finish("out", opponent(self.last))
@@ -137,6 +148,7 @@ class Duel:
         side = name.split("_")[0]
         if name != side+"_face":
             return self._finish("body", opponent(side))
+        self.stop_geom = None
         if self.touch == side:
             return
         if side == self.last or not self.crossed:
@@ -146,8 +158,11 @@ class Duel:
         self.players[side].receiving = False
         st = self.players[side].stroke
         center = d.site(side+"_center").xpos
-        self.contacts.append(dict(side=side, t=d.time, pos=d.qpos[12:15].tolist(),
-                                  offset_m=float(np.linalg.norm(d.qpos[12:15]-center)),
+        diff = d.geom_xpos[self.cork]-center
+        normal = d.site(side+"_center").xmat.reshape(3, 3)[:, 2]
+        self.contacts.append(dict(side=side, t=d.time, pos=d.geom_xpos[self.cork].tolist(),
+                                  returned=False, planned=st is not None,
+                                  offset_m=float(np.linalg.norm(diff-normal*(diff @ normal))),
                                   timing_ms=1000*(d.time-st.time) if st else None,
                                   incoming=self.before.tolist()))
 
@@ -167,6 +182,7 @@ class Duel:
         if d.ncon:
             for c in d.contact:
                 if self.cork not in c.geom:
+                    self.stop_geom = [self.model.geom(i).name for i in c.geom]
                     return self._finish("collision")
                 other = c.geom2 if c.geom1 == self.cork else c.geom1
                 result = self._contact(self.model.geom(other).name)
@@ -183,6 +199,8 @@ class Duel:
             if abs(d.qpos[13]) > self.cfg["half_width"]:
                 return self._finish("outside_posts", opponent(self.last))
             self.crossings.append(dict(side=self.last, t=d.time, z=float(d.qpos[14])))
+            if self.contacts:
+                self.contacts[-1]["returned"] = True
             self.crossed = True
         if d.time >= self.cfg["max_rally_s"]:
             return self._finish("timeout")

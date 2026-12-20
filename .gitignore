@@ -6,3 +6,4 @@ venv/
 .idea/
 *.log
 MUJOCO_LOG.TXT
+/artifacts/

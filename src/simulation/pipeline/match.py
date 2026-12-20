@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-"""双人对战主循环：两个机器人 + 三种发球 + 裁判计分。
+"""默认命令行入口运行 duel 下的双机六轴仿真。
+
+本文件的 Match 类保留给旧版训练测试与 --legacy，使用简化伸缩臂。
 
 一次回合的流程：
     发球（按权重随机挑球路）
@@ -37,7 +39,7 @@ class Match:
                  target_score=11, max_rally_time=6.0, hal=None):
         self.phys = phys
         # 硬件后端：不传就建一个 MuJoCo 仿真后端。
-        # 换成 RealBackend 就能跑真机（算法层不变）。
+        # 旧版简化运动学不适用于真机。
         self.hal = SimBackend(phys, arm_cfg) if hal is None else hal
         self.model = self.hal.model          # 仅供可视化/调试
         self.data = self.hal.data
@@ -186,7 +188,7 @@ class Match:
 
 
 # ======================================================================
-def main():
+def legacy_main():
     from config import load_yaml
 
     root = Path(__file__).resolve().parents[3]
@@ -251,6 +253,13 @@ def main():
         print(f"回合数 {summary['rounds']}，平均对打 {summary['avg_hits']:.1f} 拍，"
               f"最多 {summary['max_hits']} 拍，界内率 {summary['in_bounds_ratio']:.0%}")
     print("-" * 72)
+
+
+def main():
+    if "--legacy" in sys.argv:
+        return legacy_main()
+    from duel.cli import main as run_duel
+    return run_duel()
 
 
 if __name__ == "__main__":

@@ -116,7 +116,8 @@ def plan(samples, cfg, phys, target):
         q[0] = np.clip(q[0]+(ball[1]-center[1]-offset*n[1])/.36, -.13, .13)
         y = np.array([-sin(q[0]), cos(q[0]), 0])
         q[5] = -asin(np.clip(n @ y, -.25, .25))
-        q[3] = atan2(-n[0]*cos(q[0])-n[1]*sin(q[0]), n[2]) - q[1]-q[2]
+        pitch = atan2(-n[0]*cos(q[0])-n[1]*sin(q[0]), n[2])
+        q[3] = pitch - q[1]-q[2] + np.radians(cfg["pitch_trim_deg"])
     center, normal, joints = geometry(q, cfg)
     if np.linalg.norm(ball[:3]-center) > cfg["face_radius"] or dt <= 0:
         return None
@@ -161,7 +162,11 @@ class Player:
         """End of next interpolation interval. Replan until the final approach."""
         h = self.period
         t = now + self.cfg["latency_s"]
-        if (self.receiving and len(self.samples) >= 10
+        # Waiting for ten detections at 30 Hz can leave <100 ms to swing.
+        # Allow fewer points when the observed arc already spans 125 ms.
+        enough_data = (len(self.samples) >= 10 or
+                       len(self.samples) >= 5 and self.samples[-1][0]-self.samples[0][0] >= .125)
+        if (self.receiving and enough_data
                 and (self.stroke is None or self.stroke.time-t > .095)):
             candidate = plan(self.samples, self.cfg, self.phys, self.target)
             if candidate and .075 < candidate.time-t < .24:
@@ -170,7 +175,7 @@ class Player:
         st = self.stroke
         if st is None or t-st.time > .07:
             # Critically damped return to the ready pose.
-            accel = 19**2 * (self.home-self.q) - 38*self.dq
+            accel = 13**2 * (self.home-self.q) - 26*self.dq
         elif st.time-t < h:
             accel = (st.rates-self.dq) / h
         else:
@@ -181,6 +186,9 @@ class Player:
             accel = a + .5*h*jerk
         bound = self.cfg["max_accel_rad_s2"]
         vel = np.clip(self.dq+h*np.clip(accel, -bound, bound), -self.vmax, self.vmax)
-        self.q = np.clip(self.q+.5*h*(vel+self.dq), *self.limits.T)
+        next_q = self.q+.5*h*(vel+self.dq)
+        if (next_q < self.limits[:, 0]).any() or (next_q > self.limits[:, 1]).any():
+            raise ValueError("planned trajectory exceeds joint limits")
+        self.q = next_q
         self.dq = vel
         return self.q, self.dq

@@ -58,7 +58,8 @@ def racket(parent, contact, side, cfg):
     add(head, "site", name=side+"_center", size=".001", rgba="0 0 0 0")
     add(head, "geom", name=side+"_face", type="cylinder", size=[radius, HALF_FACE],
         mass=mass*.55, rgba=".83 .94 1 .12")
-    add(contact, "pair", geom1="cork", geom2=side+"_face", condim=1,
+    add(contact, "pair", geom1="cork", geom2=side+"_face", condim=3,
+        friction=[cfg["face_friction"]]*2 + [.001, .0001, .0001],
         solref=[-cfg["contact_stiffness"], -cfg["contact_damping"]],
         solimp=".95 .95 .001")
     for i in range(40):
@@ -96,9 +97,10 @@ def robot(world, actuators, contact, side, cfg, urdf):
 def shuttle(world, cfg, physics):
     bird = add(world, "body", name="shuttle", pos="0 0 .65")
     add(bird, "freejoint", name="flight")
-    # Cork-centred approximation. The skirt contributes inertia and aerodynamic torque.
-    add(bird, "inertial", pos="0 0 0", mass=physics["mass"], diaginertia="4e-6 4e-6 1.5e-6")
-    add(bird, "geom", name="cork", type="sphere", size=cfg["cork_radius"],
+    # Free joint at COM. Offset the contact to generate flip torque on impact.
+    add(bird, "inertial", pos="0 0 0", mass=physics["mass"], diaginertia=cfg["shuttle_inertia"])
+    bird = add(bird, "body", name="nose", pos=[0, 0, -cfg["cork_to_com"]])
+    add(bird, "geom", name="cork", mass=0, type="sphere", size=cfg["cork_radius"],
         rgba="1 .96 .76 1")
     detail(bird, type="cylinder", size=".013 .004", pos="0 0 .009", rgba=".9 .18 .07 1")
     for i in range(16):
@@ -111,7 +113,7 @@ def shuttle(world, cfg, physics):
 
 def court(world, cfg):
     x, y, h = cfg["half_length"], cfg["half_width"], cfg["net_height"]
-    add(world, "light", pos="-.6 -.65 1.8", dir=".3 .35 -1", diffuse=".7 .7 .7",
+    add(world, "light", pos="-.6 -.65 1.8", dir=".22 .12 -1", diffuse=".55 .55 .55",
         type="directional")
     add(world, "light", pos="1 .4 1.5", dir="-.5 -.3 -1", diffuse=".4 .4 .4",
         castshadow="false")
@@ -143,6 +145,8 @@ def build(cfg, physics):
     add(visual, "global", offwidth=1280, offheight=720)
     add(visual, "headlight", ambient=".38 .38 .38", diffuse=".42 .42 .42")
     add(visual, "quality", shadowsize=2048)
+    add(visual, "rgba", haze=".08 .12 .17 0")
+    add(visual, "map", shadowclip=1.2)
     assets = add(root, "asset")
     add(assets, "texture", type="skybox", builtin="gradient", rgb1=".08 .12 .17",
         rgb2=".08 .12 .17", width=128, height=128)
@@ -165,7 +169,7 @@ def build(cfg, physics):
 def camera():
     cam = mj.MjvCamera()
     mj.mjv_defaultCamera(cam)
-    cam.lookat[:] = [0, 0, .255]
-    cam.distance, cam.azimuth, cam.elevation = 1.50, -82, -15
+    cam.lookat[:] = [0, 0, .224]
+    cam.distance, cam.azimuth, cam.elevation = 1.55, -84, -15
     return cam
 

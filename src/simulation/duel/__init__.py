@@ -1,1 +1,1 @@
-"""Fixed-base myCobot 280 M5 doubles of the same simulated plant."""
+"""Tabletop badminton with two fixed-base myCobot 280 M5 arms."""

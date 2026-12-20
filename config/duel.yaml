@@ -18,6 +18,11 @@ tool_kg: 0.055
 tool_length: 0.20
 face_radius: 0.095
 cork_radius: 0.013
+cork_to_com: 0.007
+pressure_arm: 0.055
+angular_damping: 0.000034
+shuttle_inertia: [0.0000026, 0.0000026, 0.0000012]
+face_friction: 0.15
 contact_stiffness: 490000
 contact_damping: 135
 restitution_estimate: 0.66
@@ -29,7 +34,7 @@ half_length: 0.68
 flight_s: 0.48
 strike_deg: [0, -15, -40, 20.5, 0, 0]
 feed_jitter: 0.012
-target_depth: 0.025
-target_width: 0.050
-
-
+target_depth: 0.065
+target_width: 0.215
+# 仅用于规划，在当前仿真拍面摩擦下的经验俯仰补偿
+pitch_trim_deg: 1.65
