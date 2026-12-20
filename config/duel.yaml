@@ -1,0 +1,35 @@
+# SI 单位。仅供仿真。真机工作空间和运动开关均不参与此文件。
+step_s: 0.00025
+control_hz: 50
+latency_s: 0.020
+max_rally_s: 10
+# M5 参数表。速度取 ROS URDF，上限并非负载下的保证值。
+limits_deg: [[-168,168], [-140,140], [-150,150], [-150,150], [-155,160], [-180,180]]
+max_deg_s: 160
+# 以下为待辨识的伺服与质量分配假设，含固定底座共 800 g
+link_kg: [0.200, 0.100, 0.130, 0.120, 0.100, 0.110, 0.040]
+max_torque_nm: [1.3, 1.6, 1.3, 0.8, 0.6, 0.4]
+kp: [45, 90, 68, 46, 25, 18]
+kv: [1.4, 2.5, 1.8, 1.0, 0.55, 0.28]
+armature: [0.003, 0.004, 0.003, 0.002, 0.001, 0.0007]
+max_accel_rad_s2: 24
+# 轻量短拍，含转接件。长度从法兰中心量到拍心
+tool_kg: 0.055
+tool_length: 0.20
+face_radius: 0.095
+cork_radius: 0.013
+contact_stiffness: 490000
+contact_damping: 135
+restitution_estimate: 0.66
+# 固定工位的近距离练习场
+base_x: 0.75
+net_height: 0.36
+half_width: 0.44
+half_length: 0.68
+flight_s: 0.48
+strike_deg: [0, -15, -40, 20.5, 0, 0]
+feed_jitter: 0.012
+target_depth: 0.025
+target_width: 0.050
+
+
