@@ -2,7 +2,25 @@
 
 羽毛球机器人 —— 个人实现仓库。
 
-## 进度记录
+## myCobot 280 M5 双机对战
+
+默认对战入口运行两个固定底座的六轴机械臂。球由外部喂入，后续飞行和触拍由 MuJoCo 计算。计分模式会打向不同落点，中路对练适合检查连续回击。
+
+```powershell
+python src/simulation/pipeline/match.py --view --rounds 5
+python src/simulation/pipeline/match.py --view --mode rally --rounds 1 --speed 0.5
+python tests/check_duel.py
+```
+
+**仅限仿真。** 当前使用 36 cm 练习网和 55 g 假设短拍。默认挥拍会超出 `config/hardware.yaml` 记录的工作区，不能将关节记录直接发送至真机。
+
+[完整使用说明、实测前检查、来源和回归结果](docs/mycobot-duel.md) · [模型配置](config/duel.yaml) · [厂商模型来源](models/mycobot280/README.md)
+
+[![两台 myCobot 280 M5 近网对打，点击查看三局慢放](docs/media/preview.png)](docs/media/mycobot-duel.mp4)
+
+## 旧版进度记录
+
+下文保留原课程和全场简化模型的记录。原命令行对战加 `--legacy` 可复现，`pipeline.train`、旧版 HAL 和 `pipeline.match.Match` 仍使用原模型。
 
 | 时间 | 里程碑 | 状态 |
 | --- | --- | --- |
