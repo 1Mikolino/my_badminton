@@ -1,0 +1,24 @@
+# 实测后再设 true。单位 mm、g。外形沿法兰 +Z，XY 包住全部侧向突出物。
+verified: false
+# 仅现场向导 1/4。open_table 假定底座安装面为桌面，四周及上方净空。旧场地用 bounded。
+guide_site: open_table
+guide_camera: "USB Camera"
+guide_rotate: 90
+guide_laptop: "HD Webcam"
+pingpong_feed: left_to_right
+gripper_xyz: [94, 50, 112]
+gripper_g: 110
+# 从夹爪最前端到拍面最远端；包含整个外露拍柄。示例值，必须测量。
+paddle_xyz: [80, 16, 70]
+paddle_g: 25
+sweep_deg: 6
+speed: 10
+# 仅选项 7 的无拍离线试验。不会写入真机运动配置。
+unloaded_sim:
+  tool_clearance_mm: 4
+  ready_j5_deg: 40.6
+  sweep_deg: 30
+# 仅演示用。真机用空挥实测半程时间加相机延迟。
+preview_lead_ms: 120
+camera_delay_ms: 35
+

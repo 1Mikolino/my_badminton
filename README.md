@@ -2,6 +2,10 @@
 
 羽毛球机器人 —— 个人实现仓库。
 
+## V1.0 单目定点击球
+
+双击 [start-guide.cmd](start-guide.cmd) 进入中文现场向导，或运行 `python src/play.py --mode guide`。离线演示用 `python src/play.py --mode demo`。用 `python src/play.py --mode vision --record` 录制现场来球，机械臂不动。[现场操作、夹爪尺寸与故障排查](docs/play-v1.md)。真机模式为单次试验，尚未通过实际击球验证。
+
 ## myCobot 280 M5 双机对战
 
 默认对战入口运行两个固定底座的六轴机械臂。球由外部喂入，后续飞行和触拍由 MuJoCo 计算。计分模式会打向不同落点，中路对练适合检查连续回击。

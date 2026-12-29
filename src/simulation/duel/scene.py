@@ -73,7 +73,7 @@ def racket(parent, contact, side, cfg):
             rod(head, a, b, .00065, ".87 .95 1 1")
 
 
-def robot(world, actuators, contact, side, cfg, urdf):
+def robot(world, actuators, contact, side, cfg, urdf, tool_builder=racket):
     sign = SIGN[side]
     base = add(world, "body", name=side+"_base", pos=[sign*cfg["base_x"], -sign*.06462, 0],
                euler=[0, 0, pi if sign > 0 else 0])
@@ -91,7 +91,7 @@ def robot(world, actuators, contact, side, cfg, urdf):
         mesh = f"joint{i+1}"
         add(body, "geom", name=f"{side}_link{i}", type="mesh", mesh=mesh,
             material=mesh, mass=cfg["link_kg"][i], **origin(link.find("visual/origin")))
-    racket(body, contact, side, cfg)
+    tool_builder(body, contact, side, cfg)
 
 
 def shuttle(world, cfg, physics):
@@ -136,7 +136,7 @@ def court(world, cfg):
     detail(world, type="box", size=[.002, y, .005], pos=[0, 0, h-.005], rgba=white)
 
 
-def build(cfg, physics):
+def build(cfg, physics, *, single_tool=None):
     root = ET.Element("mujoco", model="myCobot 280 M5 | rally")
     add(root, "compiler", angle="radian", eulerseq="XYZ", assetdir=ASSETS)
     add(root, "option", timestep=cfg["step_s"], gravity=[0, 0, -physics["gravity"]],
@@ -158,11 +158,14 @@ def build(cfg, physics):
     world = add(root, "worldbody")
     motors = add(root, "actuator")
     contact = add(root, "contact")
-    court(world, cfg)
     urdf = ET.parse(ASSETS / "mycobot_280_m5.urdf")
-    for side in SIDES:
-        robot(world, motors, contact, side, cfg, urdf)
-    shuttle(world, cfg, physics)
+    if single_tool is None:
+        court(world, cfg)
+        for side in SIDES:
+            robot(world, motors, contact, side, cfg, urdf)
+        shuttle(world, cfg, physics)
+    else:
+        robot(world, motors, contact, "left", cfg, urdf, single_tool)
     return mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
 
 
